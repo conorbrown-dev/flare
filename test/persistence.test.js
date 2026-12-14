@@ -105,8 +105,9 @@ test("rooms survive a restart", async (t) => {
     reply.messages = reply.messages.filter((m) => m !== tr);
     const expected = sent.filter((m) => m.text !== "to be deleted").map((m) => (m.text === "first" ? "first (edited)" : m.text));
     assert.deepEqual(reply.messages.map((m) => m.text), expected, "history in the same order, deletion kept");
-    assert.ok(reply.messages[0].editedAt, "edit kept");
-    assert.deepEqual(reply.messages[0].reactions.map((r) => [r.emoji, r.users.map((u) => u.name)]), [["🔥", ["Ben"]]], "reaction kept");
+    const first = reply.messages.find((m) => m.text === "first (edited)"); // Ann and Ben race, so "first" may not be first
+    assert.ok(first.editedAt, "edit kept");
+    assert.deepEqual(first.reactions.map((r) => [r.emoji, r.users.map((u) => u.name)]), [["🔥", ["Ben"]]], "reaction kept");
     assert.deepEqual(reply.messages.map((m) => m.seq), sent.filter((m) => m.text !== "to be deleted").map((m) => m.seq), "sequence numbers kept");
 
     // New messages continue the sequence instead of restarting at 1.

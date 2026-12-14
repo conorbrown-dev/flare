@@ -44,7 +44,7 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
   const [unread, setUnread] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
-  const [sheet, setSheet] = useState<null | "members" | "menu" | "delete-room" | "background" | "language" | { reactTo: string } | { confirmDelete: Message } | { image: string }>(null);
+  const [sheet, setSheet] = useState<null | "members" | "menu" | "delete-room" | "background" | "language" | "agent-token" | { reactTo: string } | { confirmDelete: Message } | { image: string }>(null);
   const [notifyOn, setNotifyOn] = useState(() => notificationsWanted() && notificationPermission() === "granted");
   // Offer notifications once, in the chat, to people who haven't decided yet.
   const [offerNotify, setOfferNotify] = useState(() => {
@@ -253,6 +253,24 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
     } catch { /* share sheet dismissed */ }
   }
 
+  const [tokenCopied, setTokenCopied] = useState(false);
+  const agentCurl = [
+    `curl -X POST ${location.origin}/api/rooms/${room}/messages \\`,
+    `  -H "Authorization: Bearer $FLARE_TOKEN" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '{"name": "Claude", "title": "Ready for review", "text": "The PR is ready for you to check."}'`,
+  ].join("\n");
+
+  async function copyAgentToken() {
+    if (!chat.newAgentToken) return;
+    try {
+      await navigator.clipboard.writeText(chat.newAgentToken);
+      setTokenCopied(true);
+    } catch {
+      toast("Couldn't copy. Select the token and copy it by hand.");
+    }
+  }
+
   const editLast = () => {
     const mine = [...messages].reverse().find((m) => m.authorId === me?.authorId && !m.pending && !m.failed && m.kind === "text");
     if (mine) setEditing(mine);
@@ -394,6 +412,11 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
             {me?.isOwner && (
               <button className="btn text-left !py-3" onClick={() => setSheet("background")}>Change background…</button>
             )}
+            {me?.isOwner && (
+              <button className="btn text-left !py-3" onClick={() => setSheet("agent-token")}>
+                Agent token… <span className="text-dim text-[12px] ml-1">{chat.agentTokenSetAt ? "on" : "off"}</span>
+              </button>
+            )}
             <button className="btn text-left !py-3" onClick={() => { setSheet(null); toggleNotifications(); }}>
               {notifyOn ? "Turn notifications off" : "Turn notifications on"}
             </button>
@@ -405,7 +428,7 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
               <button className="btn text-left !py-3 !text-primary !border-primary-dim" onClick={() => setSheet("delete-room")}>Delete room…</button>
             )}
           </div>
-          {me?.isOwner && <p className="text-[12px] text-dim mt-3">You started this room, so you can change its background or delete it.</p>}
+          {me?.isOwner && <p className="text-[12px] text-dim mt-3">You started this room, so you can change its background, give AI agents a token to post here, or delete it.</p>}
         </Sheet>
       )}
 
@@ -468,6 +491,47 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
             hidden
             onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadBackground(f); e.target.value = ""; }}
           />
+        </Sheet>
+      )}
+
+      {sheet === "agent-token" && (
+        <Sheet title="Agent token" onClose={() => { chat.forgetNewAgentToken(); setTokenCopied(false); setSheet(null); }}>
+          <div className="overflow-y-auto flex flex-col gap-3">
+            <p className="text-sm text-dim leading-relaxed">
+              Give this token to an AI agent or script so it can post into #{room}, for example to tell you when a task needs your check.
+              Its messages show with a BOT badge. Anyone with the token can post here, so keep it private.
+            </p>
+            {chat.newAgentToken ? (
+              <>
+                <label className="field">
+                  <span className="field-label">Your new token</span>
+                  <input className="input !text-[13px] font-mono" readOnly value={chat.newAgentToken} onFocus={(e) => e.target.select()} aria-label="Agent token" />
+                  <span className="field-msg">Copy it now. Flare only keeps a fingerprint of it, so it can't be shown again.</span>
+                </label>
+                <button className="btn primary !py-3" onClick={copyAgentToken}>{tokenCopied ? "Copied" : "Copy token"}</button>
+                <div>
+                  <span className="field-label">How the agent posts</span>
+                  <pre className="mt-1 p-2 bg-panel border border-line text-[11.5px] leading-snug whitespace-pre-wrap break-all select-all">{agentCurl}</pre>
+                  <p className="text-[12px] text-dim mt-1">JSON fields: text, and optionally title, link and name (who it's from).</p>
+                </div>
+              </>
+            ) : (
+              <p className="text-sm">
+                {chat.agentTokenSetAt
+                  ? `A token is on, made ${new Date(chat.agentTokenSetAt).toLocaleString()}.`
+                  : "No token yet, so agents can't post here."}
+              </p>
+            )}
+            <div className="flex flex-col gap-2">
+              <button className={`btn !py-3 ${chat.newAgentToken ? "" : "primary"}`} onClick={() => { setTokenCopied(false); chat.createAgentToken(); }}>
+                {chat.agentTokenSetAt ? "Make a new token" : "Make a token"}
+              </button>
+              {chat.agentTokenSetAt && (
+                <button className="btn !py-3 !text-primary !border-primary-dim" onClick={() => { setTokenCopied(false); chat.revokeAgentToken(); }}>Turn off the token</button>
+              )}
+            </div>
+            {chat.agentTokenSetAt && <p className="text-[12px] text-dim">Making a new token stops the old one from working at once.</p>}
+          </div>
         </Sheet>
       )}
 

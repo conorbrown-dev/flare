@@ -37,6 +37,9 @@ export function useChat({ room, name, password, onEvent }: Options) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [system, setSystem] = useState<SystemLine[]>([]);
   const [background, setBackground] = useState<string | null>(null);
+  // Owner only: when the room's agent token was made (null = none), and a just-made token to show once.
+  const [agentTokenSetAt, setAgentTokenSetAt] = useState<number | null>(null);
+  const [newAgentToken, setNewAgentToken] = useState<string | null>(null);
 
   const ws = useRef<WebSocket | null>(null);
   const meRef = useRef<Me | null>(null);
@@ -88,6 +91,7 @@ export function useChat({ room, name, password, onEvent }: Options) {
             setMe(msg.you);
             setMembers(msg.members);
             setBackground(msg.background ?? null);
+            setAgentTokenSetAt(msg.agentTokenSetAt ?? null);
             setJoinError(null);
             setStatus("open");
             const server: Message[] = msg.messages;
@@ -125,6 +129,10 @@ export function useChat({ room, name, password, onEvent }: Options) {
           case "room_updated":
             setBackground(msg.background ?? null);
             onEventRef.current({ type: "background", by: msg.by, background: msg.background ?? null });
+            break;
+          case "agent_token":
+            setAgentTokenSetAt(msg.createdAt ?? null);
+            setNewAgentToken(msg.token ?? null);
             break;
           case "room_deleted":
             stopped.current = true;
@@ -220,7 +228,7 @@ export function useChat({ room, name, password, onEvent }: Options) {
   const offline = () => onEventRef.current({ type: "error", message: "You're offline. Try again when reconnected." });
 
   return {
-    status, joinError, me, members, messages, system, background,
+    status, joinError, me, members, messages, system, background, agentTokenSetAt, newAgentToken,
     send, retryFailed, discardFailed,
     edit: (id: string, text: string) => raw({ type: "edit", id, text }) || offline(),
     remove: (id: string) => raw({ type: "delete", id }) || offline(),
@@ -228,5 +236,8 @@ export function useChat({ room, name, password, onEvent }: Options) {
     translate: (id: string, to: string) => raw({ type: "translate", id, to }) || offline(),
     deleteRoom: () => raw({ type: "delete_room" }) || offline(),
     setBackground: (src: string | null) => raw({ type: "set_background", src }) || offline(),
+    createAgentToken: () => raw({ type: "create_agent_token" }) || offline(),
+    revokeAgentToken: () => raw({ type: "revoke_agent_token" }) || offline(),
+    forgetNewAgentToken: () => setNewAgentToken(null),
   };
 }

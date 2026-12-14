@@ -40,19 +40,15 @@ A script or an AI assistant can post into one room without joining it, using tha
 
 **1. Create the room yourself.** Open `/work-notifications` in your browser, pick your name and give it a password. That makes you its owner, and keeps other people from reading it. The endpoint never creates rooms; posting to a room that doesn't exist returns 404.
 
-**2. Make a token** (long and random):
+**2. Make the room's agent token.** In the room, open ⋮ → **Agent token…** → **Make a token**, then **Copy token**. Only the room's owner sees this. Flare keeps only a fingerprint of the token, so it's shown once; making a new one stops the old one at once, and **Turn off the token** stops agents posting. Give the token to your agent (for example as `FLARE_TOKEN`).
 
-```bash
-openssl rand -hex 32
-```
-
-**3. Set it on the server** as the `NOTIFY_TOKENS` variable (on Railway: the service → Variables), then redeploy:
+**3. (Optional) Server-wide tokens.** Instead of, or as well as, the owner's token, the server can hold tokens in the `NOTIFY_TOKENS` variable (on Railway: the service → Variables), then redeploy:
 
 ```
 NOTIFY_TOKENS=work-notifications=PASTE_TOKEN_HERE
 ```
 
-If you'd rather the variable hold only a hash, store `sha256:` plus the token's SHA-256 instead:
+Make one with `openssl rand -hex 32`. If you'd rather the variable hold only a hash, store `sha256:` plus the token's SHA-256 instead:
 
 ```bash
 printf %s "PASTE_TOKEN_HERE" | sha256sum   # → NOTIFY_TOKENS=work-notifications=sha256:<that hex>
@@ -78,7 +74,7 @@ curl -X POST https://YOUR-FLARE-HOST/api/rooms/work-notifications/messages \
 
 Replies: `201 {"id", "seq", "room"}` on success, `401` for a missing or wrong token (10 wrong tries from one address lock it out for a minute), `404` if the room doesn't exist, `400`/`413` for a bad or too-large body, `429` past 30 posts a minute per room.
 
-**Rotating a token:** make a new one, replace it in `NOTIFY_TOKENS` and redeploy; the old one stops working at once. To switch over without a gap, list both for a while (`work-notifications=NEW,work-notifications=OLD`), then remove the old one.
+**Rotating a token:** for the owner's token, use **Make a new token** in the room menu. For a `NOTIFY_TOKENS` token, make a new one, replace it in the variable and redeploy; the old one stops working at once. To switch over without a gap, list both for a while (`work-notifications=NEW,work-notifications=OLD`), then remove the old one.
 
 Notifications still need the room open in a browser tab or as a home-screen app (see Notifications below); Flare doesn't send push notifications to closed tabs.
 

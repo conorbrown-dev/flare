@@ -39,11 +39,11 @@ before(startServer);
 after(stopServer);
 
 /** Joins a room and collects every later server message. */
-function join(room, name, password) {
+function join(room, name, password, clientId = randomUUID()) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://localhost:${PORT}/ws`);
     const inbox = [];
-    ws.on("open", () => ws.send(JSON.stringify({ type: "join", room, name, clientId: randomUUID(), password })));
+    ws.on("open", () => ws.send(JSON.stringify({ type: "join", room, name, clientId, password })));
     ws.on("message", (raw) => {
       const msg = JSON.parse(raw);
       if (msg.type === "joined") resolve({ ws, joined: msg, inbox, close: () => new Promise((r) => { ws.on("close", r); ws.close(); }) });
@@ -55,8 +55,8 @@ function join(room, name, password) {
 
 const waitFor = async (inbox, type) => {
   for (let i = 0; i < 100; i++) {
-    const found = inbox.find((m) => m.type === type);
-    if (found) return found;
+    const at = inbox.findIndex((m) => m.type === type);
+    if (at >= 0) return inbox.splice(at, 1)[0];
     await new Promise((r) => setTimeout(r, 20));
   }
   throw new Error(`no ${type}`);
@@ -135,13 +135,61 @@ test("bad bodies are refused", async () => {
   assert.equal((await post(ROOM, { text: "x".repeat(20_000) })).status, 413);
 });
 
-test("bot messages survive a restart", async () => {
+const OWNER_ROOM = `owned-${randomUUID().slice(0, 8)}`;
+const OWNER_ID = randomUUID();
+let ownerToken;
+
+test("the room's owner makes an agent token that posts into that room only", async () => {
+  const owner = await join(OWNER_ROOM, "Conor", "pw", OWNER_ID);
+  assert.equal(owner.joined.agentTokenSetAt, null, "the owner sees that no token is set");
+  const guest = await join(OWNER_ROOM, "Guest", "pw");
+  assert.equal(guest.joined.agentTokenSetAt, undefined, "other people aren't told about the token");
+
+  guest.ws.send(JSON.stringify({ type: "create_agent_token" }));
+  assert.equal((await waitFor(guest.inbox, "error")).code, "forbidden");
+
+  owner.ws.send(JSON.stringify({ type: "create_agent_token" }));
+  const made = await waitFor(owner.inbox, "agent_token");
+  assert.match(made.token, /^flare_[A-Za-z0-9_-]{43}$/);
+  assert.ok(made.createdAt > 0);
+  assert.ok(!guest.inbox.some((m) => m.type === "agent_token"), "the token goes only to the owner's browser");
+  ownerToken = made.token;
+
+  assert.equal((await post(OWNER_ROOM, { text: "from an agent", name: "Claude" }, ownerToken)).status, 201);
+  const got = (await waitFor(guest.inbox, "message")).message;
+  assert.equal(got.text, "from an agent");
+  assert.equal(got.bot, true);
+  assert.equal((await post(ROOM, { text: "x" }, ownerToken)).status, 401, "it doesn't work for other rooms");
+
+  // A new token replaces the old one.
+  owner.ws.send(JSON.stringify({ type: "create_agent_token" }));
+  const second = await waitFor(owner.inbox, "agent_token");
+  assert.notEqual(second.token, ownerToken);
+  assert.equal((await post(OWNER_ROOM, { text: "old" }, ownerToken)).status, 401);
+  assert.equal((await post(OWNER_ROOM, { text: "new" }, second.token)).status, 201);
+  ownerToken = second.token;
+  await guest.close(); await owner.close();
+});
+
+test("bot messages and agent tokens survive a restart", async () => {
   await stopServer();
   await startServer();
   const back = await join(ROOM, "Conor", "room-password");
   const bots = back.joined.messages.filter((m) => m.bot);
   assert.ok(bots.some((m) => m.text === "Plain note"));
   await back.close();
+
+  const owner = await join(OWNER_ROOM, "Conor", "pw", OWNER_ID);
+  assert.ok(owner.joined.agentTokenSetAt > 0);
+  assert.equal((await post(OWNER_ROOM, { text: "after restart" }, ownerToken)).status, 201);
+
+  // Turning it off stops it at once, and that sticks.
+  owner.ws.send(JSON.stringify({ type: "revoke_agent_token" }));
+  const off = await waitFor(owner.inbox, "agent_token");
+  assert.equal(off.token, null);
+  assert.equal(off.createdAt, null);
+  assert.equal((await post(OWNER_ROOM, { text: "nope" }, ownerToken)).status, 401);
+  await owner.close();
 });
 
 test("parsing NOTIFY_TOKENS", () => {

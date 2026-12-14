@@ -54,6 +54,8 @@ export function authorIdFor(clientId) {
   return crypto.createHash("sha256").update(String(clientId)).digest("hex").slice(0, 16);
 }
 
+const sha256 = (s) => crypto.createHash("sha256").update(String(s)).digest();
+
 function hashPassword(password) {
   const salt = crypto.randomBytes(16);
   const hash = crypto.scryptSync(password, salt, 32);
@@ -86,6 +88,7 @@ class Room {
     this.connections = new Map(); // connection -> member
     this.colorByAuthor = saved?.colors ?? new Map(); // keeps someone's color if they rejoin
     this.background = saved?.background ?? null; // custom background image (data URL); null = default space scene
+    this.agentToken = saved?.agentToken ?? null; // { hash, createdAt }: lets an agent post here; set by the owner
   }
 
   get hasPassword() { return this.password !== null; }
@@ -369,6 +372,32 @@ export class RoomStore {
     if (lang === msg.sentLang) msg.translationFailed = false;
     this.db?.updateMessage(room, msg);
     return msg;
+  }
+
+  /**
+   * The room's creator makes a token that lets an AI agent or script post into
+   * this room (POST /api/rooms/<room>/messages). Only its hash is kept, so the
+   * token is shown once. Making a new one replaces the old one.
+   */
+  createAgentToken(room, member) {
+    if (room.ownerId !== member.authorId) throw new ChatError("forbidden", "Only the person who started the room can make its agent token.");
+    const token = `flare_${crypto.randomBytes(32).toString("base64url")}`;
+    room.agentToken = { hash: sha256(token), createdAt: Date.now() };
+    this.db?.saveAgentToken(room);
+    return { token, createdAt: room.agentToken.createdAt };
+  }
+
+  /** The room's creator turns the agent token off. */
+  revokeAgentToken(room, member) {
+    if (room.ownerId !== member.authorId) throw new ChatError("forbidden", "Only the person who started the room can turn off its agent token.");
+    room.agentToken = null;
+    this.db?.saveAgentToken(room);
+  }
+
+  /** True if `token` is this room's agent token. */
+  agentTokenAllows(room, token) {
+    if (!room?.agentToken || typeof token !== "string" || !token || token.length > 512) return false;
+    return crypto.timingSafeEqual(sha256(token), room.agentToken.hash);
   }
 
   /** The room's creator can set a custom background image, or pass null for the default. */

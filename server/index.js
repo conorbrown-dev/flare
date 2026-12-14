@@ -131,7 +131,9 @@ async function handleNotify(req, res, rawRoom) {
 
   const name = normalizeRoomName(rawRoom);
   const token = bearerToken(req);
-  if (!name || !tokenAllows(notifyTokens, name, token)) {
+  // Either the room owner's agent token (set in the room menu) or one from NOTIFY_TOKENS.
+  const room = name ? store.get(name) : undefined;
+  if (!name || !(store.agentTokenAllows(room, token) || tokenAllows(notifyTokens, name, token))) {
     const f = fail ?? { count: 0, until: 0 };
     f.count += 1;
     if (f.count >= 10) { f.count = 0; f.until = Date.now() + 60_000; }
@@ -156,11 +158,13 @@ async function handleNotify(req, res, rawRoom) {
     throw err;
   }
 
-  const room = store.get(name);
-  if (!room) return json(res, 404, { error: `Room ${name} doesn't exist yet. Open /${name} in a browser to create it (and give it a password), then try again.` });
+  // Look the room up again: it may have been deleted (or reloaded) while the body arrived.
+  const target = store.get(name);
+  if (!target) return json(res, 404, { error: `Room ${name} doesn't exist yet. Open /${name} in a browser to create it (and give it a password), then try again.` });
+  if (target !== room && !(store.agentTokenAllows(target, token) || tokenAllows(notifyTokens, name, token))) return json(res, 401, { error: "Missing or wrong token for this room." });
   bucket.tokens -= 1;
-  const message = store.postNotification(room, built);
-  broadcast(room, { type: "message", message: publicMessage(message) });
+  const message = store.postNotification(target, built);
+  broadcast(target, { type: "message", message: publicMessage(message) });
   return json(res, 201, { id: message.id, seq: message.seq, room: name });
 }
 
@@ -269,6 +273,8 @@ wss.on("connection", (ws, req) => {
           hasPassword: room.hasPassword,
           background: room.background,
           you: { ...member, isOwner: room.ownerId === member.authorId },
+          // Only the owner learns whether an agent token is set (never the token itself).
+          agentTokenSetAt: room.ownerId === member.authorId ? room.agentToken?.createdAt ?? null : undefined,
           members: room.members(),
           messages: room.messages.map(publicMessage),
         });
@@ -322,6 +328,14 @@ wss.on("connection", (ws, req) => {
       if (msg.type === "set_background") {
         const background = store.setBackground(room, member, msg);
         return broadcast(room, { type: "room_updated", background, by: member.name });
+      }
+      if (msg.type === "create_agent_token") {
+        const { token, createdAt } = store.createAgentToken(room, member);
+        return send(ws, { type: "agent_token", token, createdAt }); // shown once, to this browser only
+      }
+      if (msg.type === "revoke_agent_token") {
+        store.revokeAgentToken(room, member);
+        return send(ws, { type: "agent_token", token: null, createdAt: null });
       }
       if (msg.type === "delete_room") {
         store.deleteRoom(room, member);

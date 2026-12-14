@@ -50,6 +50,8 @@ export class Db {
     // Columns added after the first release; existing databases get them on startup.
     const columns = new Set(this.db.prepare("PRAGMA table_info(rooms)").all().map((c) => c.name));
     if (!columns.has("background")) this.db.exec("ALTER TABLE rooms ADD COLUMN background TEXT");
+    if (!columns.has("agent_token_hash")) this.db.exec("ALTER TABLE rooms ADD COLUMN agent_token_hash BLOB");
+    if (!columns.has("agent_token_created")) this.db.exec("ALTER TABLE rooms ADD COLUMN agent_token_created INTEGER");
     const msgColumns = new Set(this.db.prepare("PRAGMA table_info(messages)").all().map((c) => c.name));
     if (!msgColumns.has("lang")) this.db.exec("ALTER TABLE messages ADD COLUMN lang TEXT");
     if (!msgColumns.has("sent_lang")) this.db.exec("ALTER TABLE messages ADD COLUMN sent_lang TEXT");
@@ -62,6 +64,7 @@ export class Db {
       touchRoom: q("UPDATE rooms SET last_activity = ?, seq = ? WHERE name = ?"),
       saveColors: q("UPDATE rooms SET colors = ? WHERE name = ?"),
       saveBackground: q("UPDATE rooms SET background = ? WHERE name = ?"),
+      saveAgentToken: q("UPDATE rooms SET agent_token_hash = ?, agent_token_created = ? WHERE name = ?"),
       deleteRoom: q("DELETE FROM rooms WHERE name = ?"),
       getMessages: q("SELECT * FROM messages WHERE room = ? ORDER BY seq"),
       insertMessage: q(`INSERT INTO messages (id, room, seq, temp_id, author_id, name, color, kind, text, src, created_at, edited_at, reactions, lang, sent_lang, translations, bot)
@@ -84,6 +87,7 @@ export class Db {
       seq: row.seq,
       colors: new Map(Object.entries(JSON.parse(row.colors))),
       background: row.background ?? null,
+      agentToken: row.agent_token_hash ? { hash: Buffer.from(row.agent_token_hash), createdAt: row.agent_token_created } : null,
       messages: this.q.getMessages.all(name).map((m) => ({
         id: m.id,
         seq: m.seq,
@@ -115,6 +119,10 @@ export class Db {
 
   saveBackground(room) {
     this.q.saveBackground.run(room.background, room.name);
+  }
+
+  saveAgentToken(room) {
+    this.q.saveAgentToken.run(room.agentToken?.hash ?? null, room.agentToken?.createdAt ?? null, room.name);
   }
 
   /** Adds a message and drops any trimmed ones in a single transaction. */
