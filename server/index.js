@@ -3,9 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-import { RoomStore, ChatError, publicMessage } from "./rooms.js";
+import { RoomStore, ChatError, publicMessage, LIMITS, normalizeRoomName } from "./rooms.js";
 import { Db } from "./db.js";
 import { createTranslator, isLanguage } from "./translate.js";
+import { parseNotifyTokens, tokenAllows, bearerToken, readJson, buildNotification, NOTIFY_LIMITS } from "./notify.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const GIPHY_API_KEY = process.env.GIPHY_API_KEY ?? "";
@@ -19,6 +20,8 @@ const DIST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist
 const db = new Db(process.env.DATABASE_FILE ?? path.join(DATA_DIR, "flare.db"));
 const store = new RoomStore(db);
 const translator = createTranslator();
+// Room tokens for POST /api/rooms/<room>/messages (see server/notify.js).
+const notifyTokens = parseNotifyTokens(process.env.NOTIFY_TOKENS);
 
 // ---------- HTTP: room lookup, GIF search, built client ----------
 
@@ -89,6 +92,8 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   try {
     if (url.pathname === "/api/config") return json(res, 200, { giphy: !!GIPHY_API_KEY, translation: translator.enabled });
+    const notifyMatch = /^\/api\/rooms\/([^/]+)\/messages$/.exec(url.pathname);
+    if (notifyMatch) return await handleNotify(req, res, decodeURIComponent(notifyMatch[1]));
     if (url.pathname.startsWith("/api/rooms/")) {
       const info = store.info(decodeURIComponent(url.pathname.slice("/api/rooms/".length)));
       return info ? json(res, 200, info) : json(res, 400, { error: "Room names use letters, numbers, - and _ (max 40)." });
@@ -105,6 +110,59 @@ const server = http.createServer(async (req, res) => {
     json(res, 502, { error: "Something went wrong." });
   }
 });
+
+// ---------- Notification endpoint: post into a room with its token ----------
+
+const notifyBuckets = new Map(); // room -> { tokens, at }: posts allowed per minute per room
+const notifyFailures = new Map(); // ip -> { count, until }: wrong tokens, 10 tries then a minute's lockout
+
+function clientIp(req) {
+  return req.headers["x-forwarded-for"]?.split(",")[0].trim() || req.socket.remoteAddress;
+}
+
+async function handleNotify(req, res, rawRoom) {
+  if (req.method !== "POST") {
+    res.setHeader("allow", "POST");
+    return json(res, 405, { error: "Use POST." });
+  }
+  const ip = clientIp(req);
+  const fail = notifyFailures.get(ip);
+  if (fail && fail.until > Date.now()) return json(res, 429, { error: "Too many wrong tokens. Try again in a minute." });
+
+  const name = normalizeRoomName(rawRoom);
+  const token = bearerToken(req);
+  if (!name || !tokenAllows(notifyTokens, name, token)) {
+    const f = fail ?? { count: 0, until: 0 };
+    f.count += 1;
+    if (f.count >= 10) { f.count = 0; f.until = Date.now() + 60_000; }
+    notifyFailures.set(ip, f);
+    res.setHeader("www-authenticate", 'Bearer realm="flare"');
+    return json(res, 401, { error: "Missing or wrong token for this room." });
+  }
+  notifyFailures.delete(ip);
+
+  const now = Date.now();
+  const bucket = notifyBuckets.get(name) ?? { tokens: NOTIFY_LIMITS.perMinute, at: now };
+  bucket.tokens = Math.min(NOTIFY_LIMITS.perMinute, bucket.tokens + ((now - bucket.at) / 60_000) * NOTIFY_LIMITS.perMinute);
+  bucket.at = now;
+  notifyBuckets.set(name, bucket);
+  if (bucket.tokens < 1) return json(res, 429, { error: `Limited to ${NOTIFY_LIMITS.perMinute} posts a minute.` });
+
+  let built;
+  try {
+    built = buildNotification(await readJson(req), { maxText: LIMITS.text, maxName: LIMITS.userName });
+  } catch (err) {
+    if (err?.status) return json(res, err.status, { error: err.error });
+    throw err;
+  }
+
+  const room = store.get(name);
+  if (!room) return json(res, 404, { error: `Room ${name} doesn't exist yet. Open /${name} in a browser to create it (and give it a password), then try again.` });
+  bucket.tokens -= 1;
+  const message = store.postNotification(room, built);
+  broadcast(room, { type: "message", message: publicMessage(message) });
+  return json(res, 201, { id: message.id, seq: message.seq, room: name });
+}
 
 // ---------- WebSocket: the chat itself ----------
 
@@ -309,6 +367,7 @@ setInterval(() => {
 setInterval(() => {
   store.sweep({ idleMs: 30 * 60_000, ttlMs: ROOM_TTL_MS });
   for (const [k, a] of attempts) if (a.until < Date.now() && a.count === 0) attempts.delete(k);
+  for (const [k, f] of notifyFailures) if (f.until < Date.now()) notifyFailures.delete(k);
 }, 10 * 60_000).unref();
 
 // Close the database cleanly when Railway stops the old container during a deploy.

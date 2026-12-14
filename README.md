@@ -32,6 +32,55 @@ To try it on your phone during development, open `http://<your-computer's-LAN-IP
 | `ANTHROPIC_API_KEY` | — | Turns on translation using Claude (model `claude-haiku-5-5`, override with `TRANSLATE_MODEL`). |
 | `DEEPL_API_KEY` | — | Turns on translation using DeepL instead (keys ending in `:fx` use the free API). Used only if no Anthropic key is set. |
 | `ROOM_TTL_DAYS` | `0` (never) | If set, rooms with no activity for this many days are deleted. |
+| `NOTIFY_TOKENS` | — | Room tokens for the notification endpoint, as `room=token` pairs separated by commas. See below. |
+
+## Posting into a room with a token (notifications)
+
+A script or an AI assistant can post into one room without joining it, using that room's token. Handy for a room like `/work-notifications` that tells you when a task needs your check. Messages from the endpoint show live to everyone in the room, trigger the usual notifications, and carry a **BOT** badge. Nobody can edit or delete them as their own.
+
+**1. Create the room yourself.** Open `/work-notifications` in your browser, pick your name and give it a password. That makes you its owner, and keeps other people from reading it. The endpoint never creates rooms; posting to a room that doesn't exist returns 404.
+
+**2. Make a token** (long and random):
+
+```bash
+openssl rand -hex 32
+```
+
+**3. Set it on the server** as the `NOTIFY_TOKENS` variable (on Railway: the service → Variables), then redeploy:
+
+```
+NOTIFY_TOKENS=work-notifications=PASTE_TOKEN_HERE
+```
+
+If you'd rather the variable hold only a hash, store `sha256:` plus the token's SHA-256 instead:
+
+```bash
+printf %s "PASTE_TOKEN_HERE" | sha256sum   # → NOTIFY_TOKENS=work-notifications=sha256:<that hex>
+```
+
+More rooms: `NOTIFY_TOKENS=work-notifications=TOKEN_A,builds=TOKEN_B`. Each token only works for its own room. Tokens must be at least 24 characters.
+
+**4. Post:**
+
+```bash
+curl -X POST https://YOUR-FLARE-HOST/api/rooms/work-notifications/messages \
+  -H "Authorization: Bearer $FLARE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Claude", "title": "Ready for review", "text": "The login fix PR is ready for you to look at.", "link": "https://github.com/you/repo/pull/12"}'
+```
+
+| Field | Required | Notes |
+|---|---|---|
+| `text` | `text` or `title` | The message, up to 4000 characters in all. |
+| `title` | | First line of the message (200 characters max). |
+| `link` | | An `http(s)` address, shown as a clickable link on the last line. |
+| `name` | | Who it's from, up to 24 characters. Defaults to `Notifier`. |
+
+Replies: `201 {"id", "seq", "room"}` on success, `401` for a missing or wrong token (10 wrong tries from one address lock it out for a minute), `404` if the room doesn't exist, `400`/`413` for a bad or too-large body, `429` past 30 posts a minute per room.
+
+**Rotating a token:** make a new one, replace it in `NOTIFY_TOKENS` and redeploy; the old one stops working at once. To switch over without a gap, list both for a while (`work-notifications=NEW,work-notifications=OLD`), then remove the old one.
+
+Notifications still need the room open in a browser tab or as a home-screen app (see Notifications below); Flare doesn't send push notifications to closed tabs.
 
 ## How each requirement is met
 
@@ -61,6 +110,7 @@ server/index.js     HTTP (room lookup, GIF search, static files) + WebSocket han
 server/rooms.js     Room rules: create/join, passwords, ordering, edit, delete, reactions
 server/db.js        Saving rooms and messages to SQLite
 server/translate.js Translation through Claude or DeepL (plus a fake one for tests)
+server/notify.js    Room tokens and message checks for the notification endpoint
 src/components/SpaceBackground.tsx  The animated space scene (canvas)
 src/lib/useChat.ts  WebSocket connection, reconnecting, message order, unsent-message queue
 src/components/     ChatScreen, MessageItem, Composer, EmojiPicker, GifPicker, Sheet
