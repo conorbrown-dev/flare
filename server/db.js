@@ -54,6 +54,7 @@ export class Db {
     if (!msgColumns.has("lang")) this.db.exec("ALTER TABLE messages ADD COLUMN lang TEXT");
     if (!msgColumns.has("sent_lang")) this.db.exec("ALTER TABLE messages ADD COLUMN sent_lang TEXT");
     if (!msgColumns.has("translations")) this.db.exec("ALTER TABLE messages ADD COLUMN translations TEXT NOT NULL DEFAULT '{}'");
+    if (!msgColumns.has("bot")) this.db.exec("ALTER TABLE messages ADD COLUMN bot INTEGER NOT NULL DEFAULT 0");
     const q = (sql) => this.db.prepare(sql);
     this.q = {
       getRoom: q("SELECT * FROM rooms WHERE name = ?"),
@@ -63,8 +64,8 @@ export class Db {
       saveBackground: q("UPDATE rooms SET background = ? WHERE name = ?"),
       deleteRoom: q("DELETE FROM rooms WHERE name = ?"),
       getMessages: q("SELECT * FROM messages WHERE room = ? ORDER BY seq"),
-      insertMessage: q(`INSERT INTO messages (id, room, seq, temp_id, author_id, name, color, kind, text, src, created_at, edited_at, reactions, lang, sent_lang, translations)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      insertMessage: q(`INSERT INTO messages (id, room, seq, temp_id, author_id, name, color, kind, text, src, created_at, edited_at, reactions, lang, sent_lang, translations, bot)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       updateMessage: q("UPDATE messages SET text = ?, edited_at = ?, reactions = ?, translations = ? WHERE id = ?"),
       deleteMessage: q("DELETE FROM messages WHERE id = ?"),
       staleRooms: q("SELECT name FROM rooms WHERE last_activity < ?"),
@@ -99,6 +100,7 @@ export class Db {
         lang: m.lang ?? null,
         sentLang: m.sent_lang ?? null,
         translations: JSON.parse(m.translations ?? "{}"),
+        bot: !!m.bot,
       })),
     };
   }
@@ -120,7 +122,7 @@ export class Db {
     this.transaction(() => {
       this.q.insertMessage.run(m.id, room.name, m.seq, m.tempId ?? null, m.authorId, m.name, m.color, m.kind,
         m.text ?? null, m.src ?? null, m.createdAt, m.editedAt ?? null, reactionsToJson(m.reactions),
-        m.lang ?? null, m.sentLang ?? null, JSON.stringify(m.translations ?? {}));
+        m.lang ?? null, m.sentLang ?? null, JSON.stringify(m.translations ?? {}), m.bot ? 1 : 0);
       for (const old of trimmed) this.q.deleteMessage.run(old.id);
       this.q.touchRoom.run(room.lastActivity, room.seq, room.name);
     });

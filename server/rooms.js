@@ -161,6 +161,7 @@ export function publicMessage(msg) {
     translations: msg.translations && Object.keys(msg.translations).length ? msg.translations : undefined,
     translating: msg.translating?.size ? [...msg.translating] : undefined, // languages being translated right now
     translationFailed: msg.translationFailed || undefined,
+    bot: msg.bot || undefined, // posted through the notification endpoint, not by a person
     reactions: [...msg.reactions].map(([emoji, users]) => ({
       emoji,
       users: [...users].map(([authorId, name]) => ({ authorId, name })),
@@ -279,6 +280,33 @@ export class RoomStore {
     };
     // Ask for a translation only when there's text, a known source language, and a different target.
     if (text && message.lang && isLanguage(translateTo) && translateTo !== message.lang) message.sentLang = translateTo;
+    const trimmed = room.add(message);
+    this.db?.addMessage(room, message, trimmed);
+    return message;
+  }
+
+  /**
+   * Posts a message from the notification endpoint (a script or assistant with
+   * the room's token). It's marked as a bot message and can't be edited by anyone.
+   */
+  postNotification(room, { name, text }) {
+    const authorId = `bot-${authorIdFor(`notifier:${name.toLowerCase()}`)}`;
+    const [color, newColor] = room.pickColor(authorId);
+    if (newColor) this.db?.saveColors(room);
+    const message = {
+      id: crypto.randomUUID(),
+      authorId,
+      name,
+      color,
+      kind: "text",
+      text,
+      createdAt: Date.now(),
+      reactions: new Map(),
+      lang: null,
+      sentLang: null,
+      translations: {},
+      bot: true,
+    };
     const trimmed = room.add(message);
     this.db?.addMessage(room, message, trimmed);
     return message;

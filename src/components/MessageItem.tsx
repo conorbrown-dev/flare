@@ -80,7 +80,13 @@ export const MessageItem = memo(function MessageItem({
       <div className="flex items-baseline gap-2">
         <div className="flex-1 min-w-0 break-words whitespace-pre-wrap leading-snug text-[15px]">
           <span className="font-semibold mr-1.5" style={{ color }}>
-            {m.name}:
+            {m.name}
+            {m.bot && (
+              <span className="ml-1 align-middle rounded px-1 py-px text-[10px] font-semibold uppercase tracking-wide border border-line text-dim" title="Posted automatically with this room's token">
+                bot
+              </span>
+            )}
+            :
           </span>
           {m.kind === "text" && shownText && (jumbo ? <span className="text-4xl leading-tight align-middle">{shownText}</span> : <Linkified text={shownText} />)}
           {m.kind !== "text" && shownText && <Linkified text={shownText} />}
