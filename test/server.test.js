@@ -49,8 +49,9 @@ async function client(clientId = randomUUID()) {
         }, 2000);
       });
     },
-    async join(room, name, password) {
-      this.send({ type: "join", room, name, password, clientId });
+    queue,
+    async join(room, name, password, announce) {
+      this.send({ type: "join", room, name, password, clientId, announce });
       return this.next("joined", "error");
     },
     close: () => new Promise((r) => { ws.on("close", r); ws.close(); }),
@@ -171,19 +172,64 @@ test("only the author can edit or delete; anyone can react", async () => {
   await Promise.all([a, b].map((x) => x.close()));
 });
 
-test("others hear when someone joins and leaves (but not for a second tab)", async () => {
+test("pressing join and leave tells others (but not for a second tab)", async () => {
   const name = room();
   const a = await client(); const b = await client();
-  await a.join(name, "Ann"); await b.join(name, "Ben");
-  assert.equal((await a.next("presence")).event, "join");
+  await a.join(name, "Ann");
+  await b.join(name, "Ben", undefined, true);
+  const j = await a.next("presence");
+  assert.equal(j.event, "join");
+  assert.equal(j.member.name, "Ben");
   const b2 = await client(b.clientId); // same browser, second tab
-  await b2.join(name, "Ben");
-  await b2.close();
-  await b.close();
+  await b2.join(name, "Ben", undefined, true);
+  b2.send({ type: "leave" });
+  await b2.next("left");
+  b.send({ type: "leave" });
+  await b.next("left");
   const p = await a.next("presence");
   assert.equal(p.event, "leave");
   assert.equal(p.member.name, "Ben");
   assert.deepEqual(p.members.map((m) => m.name), ["Ann"]);
+  // Only one join and one leave line reached Ann.
+  assert.equal(a.queue.filter((m) => m.type === "presence").length, 0);
+  await Promise.all([a, b, b2].map((x) => x.close()));
+});
+
+test("connections opening and dropping only update the member list", async () => {
+  const name = room();
+  const a = await client(); const b = await client();
+  await a.join(name, "Ann");
+  await b.join(name, "Ben"); // reconnect, reload or saved-name entry: no announce
+  const joined = await a.next("members", "presence");
+  assert.equal(joined.type, "members");
+  assert.deepEqual(joined.members.map((m) => m.name).sort(), ["Ann", "Ben"]);
+  await b.close(); // tab closed, phone locked, network lost
+  const dropped = await a.next("members", "presence");
+  assert.equal(dropped.type, "members");
+  assert.deepEqual(dropped.members.map((m) => m.name), ["Ann"]);
+  // Back again after a drop, even having pressed join earlier in that session: still quiet.
+  const b3 = await client(b.clientId);
+  await b3.join(name, "Ben");
+  assert.equal((await a.next("members", "presence")).type, "members");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(a.queue.filter((m) => m.type === "presence").length, 0);
+  await Promise.all([a, b3].map((x) => x.close()));
+});
+
+test("after leaving on purpose, closing the page adds nothing and the room needs a new join", async () => {
+  const name = room();
+  const a = await client(); const b = await client();
+  await a.join(name, "Ann");
+  await b.join(name, "Ben", undefined, true);
+  await a.next("presence");
+  b.send({ type: "leave" });
+  await b.next("left");
+  assert.equal((await a.next("presence")).event, "leave");
+  b.send({ type: "send", tempId: "t1", kind: "text", text: "still here?" });
+  assert.equal((await b.next("error")).code, "invalid");
+  await b.close();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(a.queue.filter((m) => m.type === "presence" || m.type === "members").length, 0);
   await a.close();
 });
 

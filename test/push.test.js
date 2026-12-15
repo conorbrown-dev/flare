@@ -193,8 +193,8 @@ async function client(clientId = randomUUID()) {
         setTimeout(() => { const j = waiters.indexOf(waiter); if (j >= 0) { waiters.splice(j, 1); reject(new Error(`timed out waiting for ${types}`)); } }, 2000);
       });
     },
-    async join(room, name) {
-      this.send({ type: "join", room, name, clientId });
+    async join(room, name, announce) {
+      this.send({ type: "join", room, name, clientId, announce });
       return this.next("joined", "error");
     },
     close: () => new Promise((r) => { ws.on("close", r); ws.close(); }),
@@ -241,6 +241,30 @@ test("a new message is pushed to other people's devices, encrypted and signed", 
   await ben.close();
   ana.send({ type: "send", tempId: "t4", kind: "text", text: "phone locked?" });
   assert.equal(benPhone.decrypt((await nextPush(`/ben-${room}`)).body).body, "phone locked?");
+  await ana.close();
+});
+
+test("people joining and leaving never push, by button or by dropped connection", async () => {
+  const room = `push-${randomUUID().slice(0, 8)}`;
+  const ana = await client();
+  await ana.join(room, "Ana");
+  const anaPhone = fakeDevice(`${pushBase}/ana-${room}`);
+  ana.send({ type: "push_subscribe", subscription: anaPhone.subscription, looking: false });
+  assert.equal((await ana.next("push_subscribed", "error")).type, "push_subscribed");
+
+  const ben = await client();
+  await ben.join(room, "Ben", true); // pressed the join button
+  assert.equal((await ana.next("presence")).event, "join");
+  ben.send({ type: "leave" }); // pressed the leave button
+  await ben.next("left");
+  assert.equal((await ana.next("presence")).event, "leave");
+  await ben.close();
+  const cat = await client();
+  await cat.join(room, "Cat"); // reconnect: quiet
+  await ana.next("members");
+  await cat.close(); // dropped: quiet
+  await ana.next("members");
+  await noPush(`/ana-${room}`);
   await ana.close();
 });
 

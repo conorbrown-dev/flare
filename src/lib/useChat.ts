@@ -17,6 +17,8 @@ type Options = {
   room: string;
   name: string;
   password: string | null;
+  /** True when the person pressed the join button, so others see "X joined" (once). */
+  announce: boolean;
   onEvent: (e: ChatEvent) => void;
 };
 
@@ -31,7 +33,7 @@ function ordered(list: Message[]) {
   return [...confirmed, ...unconfirmed];
 }
 
-export function useChat({ room, name, password, onEvent }: Options) {
+export function useChat({ room, name, password, announce, onEvent }: Options) {
   const [status, setStatus] = useState<ChatStatus>("connecting");
   const [joinError, setJoinError] = useState<{ code: string; message: string } | null>(null);
   const [me, setMe] = useState<Me | null>(null);
@@ -46,7 +48,11 @@ export function useChat({ room, name, password, onEvent }: Options) {
   const ws = useRef<WebSocket | null>(null);
   const meRef = useRef<Me | null>(null);
   const joined = useRef(false);
-  const stopped = useRef(false); // true after a fatal error or room deletion
+  const stopped = useRef(false); // true after a fatal error, room deletion or leaving
+  // "X joined" is for pressing the join button, so only the first successful join announces.
+  // Reconnects after a dropped connection join quietly.
+  const announced = useRef(!announce);
+  const leaving = useRef<(() => void) | null>(null); // resolves leave() once the server confirms
   const outbox = useRef(new Map<string, Message>()); // tempId -> our unconfirmed message
   const lastSeq = useRef(0);
   // This device's Web Push subscription for the room, re-sent on every (re)join so the
@@ -84,7 +90,7 @@ export function useChat({ room, name, password, onEvent }: Options) {
       joined.current = false;
 
       sock.onopen = () => {
-        sock.send(JSON.stringify({ type: "join", room, name, password, clientId: clientId() }));
+        sock.send(JSON.stringify({ type: "join", room, name, password, clientId: clientId(), announce: !announced.current }));
         pinger = setInterval(() => sock.readyState === WebSocket.OPEN && sock.send('{"type":"ping"}'), 25_000);
       };
 
@@ -94,6 +100,7 @@ export function useChat({ room, name, password, onEvent }: Options) {
           case "joined": {
             retry = 0;
             joined.current = true;
+            announced.current = true;
             meRef.current = msg.you;
             setMe(msg.you);
             setMembers(msg.members);
@@ -129,12 +136,18 @@ export function useChat({ room, name, password, onEvent }: Options) {
           case "message_deleted":
             setMessages((list) => list.filter((x) => x.id !== msg.id));
             break;
-          case "presence": {
+          case "members": // someone's connection opened or dropped: no line, just the list
+            setMembers(msg.members);
+            break;
+          case "presence": { // someone pressed the join or leave button
             setMembers(msg.members);
             addSystem(`${msg.member.name} ${msg.event === "join" ? "joined" : "left"}`);
             onEventRef.current({ type: msg.event, member: msg.member });
             break;
           }
+          case "left":
+            leaving.current?.();
+            break;
           case "room_updated":
             setBackground(msg.background ?? null);
             onEventRef.current({ type: "background", by: msg.by, background: msg.background ?? null });
@@ -223,8 +236,21 @@ export function useChat({ room, name, password, onEvent }: Options) {
       window.removeEventListener("pagehide", reportLooking);
       ws.current?.close();
       ws.current = null;
+      leaving.current?.();
     };
   }, [room, name, password]);
+
+  /**
+   * The leave button: tells the room you left on purpose (others see "X left"), then
+   * resolves so the page can move on. Never waits more than a moment.
+   */
+  const leave = useCallback(() => new Promise<void>((resolve) => {
+    const done = () => { clearTimeout(t); leaving.current = null; resolve(); };
+    const t = setTimeout(done, 1500);
+    leaving.current = done;
+    if (!raw({ type: "leave" })) return done();
+    stopped.current = true; // don't reconnect when the page closes the socket
+  }), [raw]);
 
   const send = useCallback((out: Outgoing) => {
     const me = meRef.current;
@@ -259,7 +285,7 @@ export function useChat({ room, name, password, onEvent }: Options) {
 
   return {
     status, joinError, me, members, messages, system, background, agentTokenSetAt, newAgentToken,
-    send, retryFailed, discardFailed,
+    send, retryFailed, discardFailed, leave,
     edit: (id: string, text: string) => raw({ type: "edit", id, text }) || offline(),
     remove: (id: string) => raw({ type: "delete", id }) || offline(),
     react: (id: string, emoji: string) => raw({ type: "react", id, emoji }) || offline(),

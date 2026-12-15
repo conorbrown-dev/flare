@@ -10,7 +10,7 @@ type RoomInfo = { name: string; exists: boolean; hasPassword: boolean };
 type Phase =
   | { at: "checking" }
   | { at: "form"; info: RoomInfo; error?: string }
-  | { at: "chat"; name: string; password: string | null }
+  | { at: "chat"; name: string; password: string | null; announce: boolean }
   | { at: "deleted"; by: string; byMe: boolean }
   | { at: "unreachable" };
 
@@ -146,7 +146,7 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
       const name = savedName();
       const pw = savedPassword(room);
       // Open rooms let you straight in if we already know your name.
-      if (!error && info.exists && name && (!info.hasPassword || pw)) return setPhase({ at: "chat", name, password: pw });
+      if (!error && info.exists && name && (!info.hasPassword || pw)) return setPhase({ at: "chat", name, password: pw, announce: false });
       setPhase({ at: "form", info, error });
     } catch {
       setPhase({ at: "unreachable" });
@@ -182,7 +182,7 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
           onJoin={(name, password) => {
             saveName(name);
             savePassword(room, password);
-            setPhase({ at: "chat", name, password });
+            setPhase({ at: "chat", name, password, announce: true });
           }}
         />
       );
@@ -192,6 +192,7 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
           room={room}
           name={phase.name}
           password={phase.password}
+          announce={phase.announce}
           onJoinError={(code, message) => {
             if (code === "bad_password" || code === "password_required") savePassword(room, null);
             check(message); // re-check: the room may have been created by someone else meanwhile

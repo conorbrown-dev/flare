@@ -325,16 +325,30 @@ wss.on("connection", (ws, req) => {
           messages: room.messages.map(publicMessage),
         });
         if (joined.firstConnection) {
+          // "X joined" only when they pressed the join button (announce). A reconnect,
+          // a reload or opening the room link with a saved name just updates the member list.
+          const update = msg.announce === true
+            ? { type: "presence", event: "join", member, members: room.members() }
+            : { type: "members", members: room.members() };
           for (const other of room.connections.keys()) {
-            if (other !== ws && room.connections.get(other).authorId !== member.authorId) {
-              send(other, { type: "presence", event: "join", member, members: room.members() });
-            }
+            if (other !== ws && room.connections.get(other).authorId !== member.authorId) send(other, update);
           }
         }
         return;
       }
 
       if (!room || !store.rooms.has(room.name)) throw new ChatError("invalid", "Join a room first.");
+
+      if (msg.type === "leave") {
+        // The leave button: the only time others see "X left".
+        const was = room;
+        const left = store.leave(ws, was);
+        room = null;
+        member = null;
+        send(ws, { type: "left" });
+        if (left) broadcast(was, { type: "presence", event: "leave", member: left, members: was.members() });
+        return;
+      }
 
       if (msg.type === "send") {
         if (tokens <= 0) throw new ChatError("rate_limited", "Slow down a little.");
@@ -447,9 +461,8 @@ wss.on("connection", (ws, req) => {
     clearInterval(refillTranslate);
     if (!room) return;
     const left = store.leave(ws, room);
-    if (left && store.rooms.has(room.name)) {
-      broadcast(room, { type: "presence", event: "leave", member: left, members: room.members() });
-    }
+    // A dropped connection (tab closed, phone locked, network lost) leaves quietly.
+    if (left && store.rooms.has(room.name)) broadcast(room, { type: "members", members: room.members() });
   });
 });
 

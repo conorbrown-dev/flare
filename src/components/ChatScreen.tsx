@@ -19,6 +19,8 @@ type Props = {
   room: string;
   name: string;
   password: string | null;
+  /** True when they got here by pressing the join button (others see "X joined"). */
+  announce: boolean;
   onJoinError: (code: string, message: string) => void;
   onDeleted: (by: string, byMe: boolean) => void;
   onBackground: (image: string | null) => void;
@@ -39,7 +41,7 @@ function preview(m: Message) {
   return m.text ?? "";
 }
 
-export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBackground }: Props) {
+export function ChatScreen({ room, name, password, announce, onJoinError, onDeleted, onBackground }: Props) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [unread, setUnread] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
@@ -107,7 +109,7 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
     }
   }, [room, toast]);
 
-  const chat = useChat({ room, name, password, onEvent });
+  const chat = useChat({ room, name, password, announce, onEvent });
 
   // Lock-screen notifications were on: hand this device's subscription to the chat,
   // which sends it on every join. If the browser dropped it, offer to turn it on again.
@@ -514,7 +516,11 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
             {pushOn && (
               <button className="btn text-left !py-3" onClick={testPush}>Test lock-screen notification (10 s)</button>
             )}
-            <a className="btn text-left !py-3 no-underline" href="/">Leave room</a>
+            <a
+              className="btn text-left !py-3 no-underline"
+              href="/"
+              onClick={(e) => { e.preventDefault(); setSheet(null); chat.leave().then(() => location.assign("/")); }}
+            >Leave room</a>
             {me?.isOwner && (
               <button className="btn text-left !py-3 !text-primary !border-primary-dim" onClick={() => setSheet("delete-room")}>Delete room…</button>
             )}
