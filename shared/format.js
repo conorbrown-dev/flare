@@ -1,8 +1,17 @@
-// Message formatting: **bold**, *italic* and _italic_ (a small, chat-sized subset of Markdown).
-// Shared by the browser (rendering) and the server (plain text for notifications).
+// Message formatting: **bold**, *italic*, _italic_ and ``` fenced code blocks (a small,
+// chat-sized subset of Markdown). Shared by the browser (rendering) and the server (plain
+// text for notifications).
 //
-// The result is a tree of plain strings, links and bold/italic groups. It never contains
-// HTML: the browser renders it with React elements, so a message can't inject markup.
+// The result is a tree of plain strings, links, bold/italic groups and code blocks. It never
+// contains HTML: the browser renders it with React elements, so a message can't inject markup.
+//
+// Code blocks, as in Markdown or Discord:
+//   ```rust
+//   fn main() {}
+//   ```
+// The word after the opening ``` names the language (see highlight.js). The opening ``` starts
+// a line or follows a space; the closing ``` ends a line or the message. Nothing inside a
+// block is formatted, and a ``` that never closes is shown as typed.
 //
 // Rules, close to Markdown's but stricter for chat:
 // - Markers only work at word edges: `2*3*4`, `snake_case_name` and `foo**bar**` stay as typed.
@@ -53,14 +62,72 @@ function toUnits(text) {
   return units;
 }
 
+const FENCE = "```";
+const LANG_TAG_RE = /^[\w+#.-]{0,24}[ \t]*$/;
+const CLOSE_RE = /```[ \t]*(?=\n|$)/g;
+
+/**
+ * Splits a message into plain text parts and fenced code blocks:
+ *   [{ text: string } | { code: string, lang: string | null }]
+ */
+export function splitCodeBlocks(text) {
+  const src = String(text ?? "");
+  const parts = [];
+  let pos = 0; // start of text not yet put in a part
+  let from = 0; // where to look for the next opening fence
+  while (true) {
+    const open = src.indexOf(FENCE, from);
+    if (open < 0) break;
+    from = open + 1;
+    // The opening fence starts the message or a line, or follows a space.
+    if (open > 0 && !/\s/.test(src[open - 1])) continue;
+    const afterOpen = open + FENCE.length;
+    const lineEnd = src.indexOf("\n", afterOpen);
+    const firstLine = src.slice(afterOpen, lineEnd < 0 ? src.length : lineEnd);
+    let lang = null;
+    let bodyStart = afterOpen;
+    if (lineEnd >= 0 && LANG_TAG_RE.test(firstLine)) {
+      lang = firstLine.trim() || null;
+      bodyStart = lineEnd + 1;
+    }
+    CLOSE_RE.lastIndex = bodyStart;
+    const close = CLOSE_RE.exec(src);
+    if (!close) break; // no closing fence anywhere after this: the rest is plain text
+    let code = src.slice(bodyStart, close.index);
+    if (code.endsWith("\n")) code = code.slice(0, -1);
+    if (!code.trim()) continue; // ``` ``` with nothing inside stays as typed
+    // The block is drawn on its own lines, so drop the line break just before it.
+    let before = src.slice(pos, open);
+    if (before.endsWith("\n")) before = before.slice(0, -1);
+    if (before) parts.push({ text: before });
+    parts.push({ code, lang });
+    pos = close.index + close[0].length;
+    if (src[pos] === "\n") pos++; // and the line break just after it
+    from = pos;
+  }
+  if (pos < src.length) parts.push({ text: src.slice(pos) });
+  return parts;
+}
+
 /**
  * Parses a message into nodes:
- *   string               plain text
- *   { link: string }     a web link
- *   { bold: Node[] }     bold text
- *   { italic: Node[] }   italic text
+ *   string                                  plain text
+ *   { link: string }                        a web link
+ *   { bold: Node[] }                        bold text
+ *   { italic: Node[] }                      italic text
+ *   { code: string, lang: string | null }   a fenced code block (only at the top level)
  */
 export function parseFormatting(text) {
+  const nodes = [];
+  for (const part of splitCodeBlocks(text)) {
+    if ("code" in part) nodes.push(part);
+    else nodes.push(...parseInline(part.text));
+  }
+  return nodes;
+}
+
+/** Bold, italic and links in text that has no code blocks. */
+function parseInline(text) {
   const units = toUnits(String(text ?? ""));
 
   // 1. Find runs of the same marker and whether each can open and/or close.
@@ -135,14 +202,26 @@ export function parseFormatting(text) {
   return root;
 }
 
-/** True when the text uses any bold or italic. */
+/** True when the text uses any bold, italic or code block. */
 export function hasFormatting(text) {
-  const walk = (nodes) => nodes.some((n) => typeof n === "object" && (n.bold || n.italic));
+  const walk = (nodes) => nodes.some((n) => typeof n === "object" && (n.bold || n.italic || "code" in n));
   return walk(parseFormatting(text));
 }
 
 /** The message as plain text, without the formatting marks (for notifications). */
 export function plainText(text) {
   const flat = (nodes) => nodes.map((n) => (typeof n === "string" ? n : n.link ?? flat(n.bold ?? n.italic))).join("");
-  return flat(parseFormatting(text));
+  const nodes = parseFormatting(text);
+  let out = "";
+  nodes.forEach((n, i) => {
+    if (typeof n === "object" && "code" in n) {
+      // A code block keeps its own lines, without the ``` fences.
+      if (out && !out.endsWith("\n")) out += "\n";
+      out += n.code;
+      if (i < nodes.length - 1) out += "\n";
+    } else {
+      out += flat([n]);
+    }
+  });
+  return out;
 }

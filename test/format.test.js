@@ -43,3 +43,38 @@ test("plain text for notifications drops the marks", () => {
   assert.equal(plainText("**Build** passed, _finally_"), "Build passed, finally");
   assert.equal(plainText("emoji 🎉 **ok**"), "emoji 🎉 ok");
 });
+
+test("fenced code blocks", () => {
+  assert.deepEqual(p("```rust\nfn main() {}\n```"), [{ code: "fn main() {}", lang: "rust" }]);
+  assert.deepEqual(p("look:\n```cs\nvar x = 1;\nx++;\n```\n**nice**"), [
+    "look:",
+    { code: "var x = 1;\nx++;", lang: "cs" },
+    { bold: ["nice"] },
+  ]);
+  // No language, and the one-line form.
+  assert.deepEqual(p("```\nplain\n```"), [{ code: "plain", lang: null }]);
+  assert.deepEqual(p("```console.log(1)```"), [{ code: "console.log(1)", lang: null }]);
+  assert.deepEqual(p("try ```x = 1```"), ["try ", { code: "x = 1", lang: null }]);
+  // Two blocks, and text between them.
+  assert.deepEqual(p("```py\na\n```\nthen\n```ts\nb\n```"), [{ code: "a", lang: "py" }, "then", { code: "b", lang: "ts" }]);
+});
+
+test("nothing inside a code block is formatted", () => {
+  assert.deepEqual(p("```py\nx = 2*3*4  # **not bold** https://example.com\n```"), [
+    { code: "x = 2*3*4  # **not bold** https://example.com", lang: "py" },
+  ]);
+  assert.deepEqual(p("```html\n<script>alert(1)</script>\n```"), [{ code: "<script>alert(1)</script>", lang: "html" }]);
+});
+
+test("backticks that don't make a block stay as typed", () => {
+  for (const s of ["```unclosed\ncode", "a```b```", "``` ```", "``````", "``inline``", "`one`"]) {
+    assert.equal(plainText(s), s, s);
+    assert.equal(hasFormatting(s), false, s);
+  }
+});
+
+test("plain text keeps a code block's lines without the fences", () => {
+  assert.equal(plainText("fixed:\n```rust\nlet x = 1;\n```\nok"), "fixed:\nlet x = 1;\nok");
+  assert.equal(plainText("```js\nfoo()\n```"), "foo()");
+  assert.equal(hasFormatting("```js\nfoo()\n```"), true);
+});

@@ -37,6 +37,30 @@
 /* Keeps message text crisp over the space scene or a custom photo. */
 .msg { text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 6px rgba(0, 0, 0, 0.5); }
 
+/* ``` code blocks in messages (CodeBlock.tsx). Colors are picked to stay readable on the
+   dark block over any background, and don't follow the room's theme color. */
+.code-block {
+  display: block; position: relative; margin: 4px 0 2px; padding: 8px 10px;
+  background: rgba(10, 11, 13, 0.88); border: 1px solid var(--line); border-radius: 4px;
+  overflow-x: auto; white-space: pre; tab-size: 4; text-shadow: none;
+  font: 13px/1.45 ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+  color: #dfe2e6; cursor: text;
+}
+.code-block code { font: inherit; }
+.code-lang {
+  display: block; margin: -2px 0 4px; font: 600 10.5px/1.2 "Segoe UI", system-ui, sans-serif;
+  letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-dim);
+}
+.tok-keyword { color: #c792ea; }
+.tok-string { color: #a5d6a7; }
+.tok-number, .tok-literal { color: #f0a868; }
+.tok-comment { color: #8a949e; font-style: italic; }
+.tok-type { color: #f2cc72; }
+.tok-func { color: #7cb7ff; }
+.tok-meta { color: #5fd3e0; }
+.tok-tag { color: #ff8a80; }
+.tok-attr { color: #f0a868; }
+
 @keyframes sheet-in { from { transform: translateY(16px); opacity: 0; } }
 @keyframes toast-in { from { transform: translateY(-6px); opacity: 0; } }
 .sheet-in { animation: sheet-in 0.16s ease-out; }

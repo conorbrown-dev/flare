@@ -8,16 +8,18 @@ import { QUICK_REACTIONS } from "./EmojiPicker";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { Blurred } from "./Blurred";
 import { parseFormatting, type FormatNode } from "../../shared/format.js";
+import { CodeBlock } from "./CodeBlock";
 
 /**
- * The message text with **bold**, *italic* and clickable web links. Built from React
- * elements only, so a message can never inject HTML.
+ * The message text with **bold**, *italic*, clickable web links and ``` code blocks.
+ * Built from React elements only, so a message can never inject HTML.
  */
 function Formatted({ text }: { text: string }) {
   const render = (nodes: FormatNode[], path: string): ReactNode[] =>
     nodes.map((n, i) => {
       const key = `${path}.${i}`;
       if (typeof n === "string") return n;
+      if ("code" in n) return <CodeBlock key={key} code={n.code} lang={n.lang} />;
       if ("link" in n) {
         return (
           <a key={key} href={n.link} target="_blank" rel="noopener noreferrer nofollow" className="text-primary underline underline-offset-2 break-all">
