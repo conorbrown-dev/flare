@@ -837,7 +837,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
           <p className="text-sm text-dim leading-relaxed mb-3">Everyone in #{room} sees this background.</p>
           <div className="aspect-video w-full border border-line mb-3 relative overflow-hidden bg-[#05060b] grid place-items-center">
             {chat.background
-              ? <img src={chat.background} alt="Current background" className="absolute inset-0 w-full h-full object-cover" />
+              ? <img src={chat.background} alt="Current background" className="absolute inset-0 w-full h-full object-contain" />
               : <span className="text-[12px] uppercase tracking-[0.12em] text-dim">Space (default)</span>}
           </div>
           <div className="flex flex-col gap-2">
