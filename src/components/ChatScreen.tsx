@@ -1,11 +1,13 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { colorFor, colorName, PALETTE } from "../lib/colors";
+import { applyTheme, DEFAULT_THEME, normalizeHex, THEME_PRESETS, themeFor, themeName } from "../lib/theme";
 import { existingPushSubscription, notificationPermission, notify, notifyNow, pushSupported, requestNotifications, subscribePush } from "../lib/notify";
 import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "../lib/languages";
 import { prepareImage } from "../lib/media";
 import {
   notificationsWanted, pushWanted, rememberRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
   setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted, seenOrbits, saveSeenOrbits, savePassword, clientId,
+  savedTheme, saveTheme,
 } from "../lib/storage";
 import { addPasskey, passkeyErrorMessage, passkeysSupported } from "../lib/passkeys";
 import { playMessageSound, primeSound } from "../lib/sound";
@@ -60,7 +62,20 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   const [unread, setUnread] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
-  const [sheet, setSheet] = useState<null | "members" | "menu" | "color" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
+  const [sheet, setSheet] = useState<null | "members" | "menu" | "color" | "theme" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
+  // The app's theme color on this device (null = Flare orange). Separate from the name color above.
+  const [themeColor, setThemeColor] = useState<string | null>(() => normalizeHex(savedTheme()));
+  const pickTheme = (hex: string | null) => {
+    const picked = hex === DEFAULT_THEME ? null : normalizeHex(hex);
+    setThemeColor(picked);
+    saveTheme(picked);
+    applyTheme(picked);
+  };
+  useEffect(() => {
+    const sync = (e: StorageEvent) => { if (e.key === "chat.theme") setThemeColor(normalizeHex(e.newValue)); };
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, []);
   const [orbitDraft, setOrbitDraft] = useState("");
   // Orbits: what this tab shows and the room's list, kept in refs for the event handler below.
   const orbitsRef = useRef<Orbit[]>([]);
@@ -520,7 +535,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
           <p className="text-[12px] text-dim truncate">
             {status === "open" ? `${members.length} here${chat.me ? ` · you're ` : ""}` : status === "reconnecting" ? "Reconnecting…" : "Connecting…"}
             {status === "open" && me && (
-              <button className="bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2" style={{ color: colorFor(me.color) }} onClick={() => setSheet("color")} aria-label={`${me.name}, change your color`} title="Change your color">{me.name}</button>
+              <button className="bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2" style={{ color: colorFor(me.color) }} onClick={() => setSheet("color")} aria-label={`${me.name}, change your name color`} title="Change your name color">{me.name}</button>
             )}
           </p>
         </div>
@@ -690,7 +705,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
                   <span className="font-semibold truncate" style={{ color: colorFor(m.color) }}>{m.name}</span>
                   {chat.orbits.length > 1 && m.channel && <span className="text-[12px] text-dim truncate">in {orbitLabel(m.channel)}</span>}
                 </span>
-                {m.authorId === me?.authorId && <button className="chip flex-none" onClick={() => setSheet("color")}>Color</button>}
+                {m.authorId === me?.authorId && <button className="chip flex-none" onClick={() => setSheet("color")}>Name color</button>}
                 {m.authorId === me?.authorId && <span className="tag">you</span>}
               </li>
             ))}
@@ -710,7 +725,10 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
               {!screen.supported && <span className="text-dim text-[12px] ml-1">computer only</span>}
             </button>
             <button className="btn text-left !py-3 !flex items-center gap-2" onClick={() => setSheet("color")}>
-              Your color… <span className="w-3 h-3 flex-none" style={{ background: colorFor(me?.color ?? 0) }} aria-hidden="true" /><span className="text-[12px]" style={{ color: colorFor(me?.color ?? 0) }}>{colorName(me?.color ?? 0)}</span>
+              Your name color… <span className="w-3 h-3 flex-none" style={{ background: colorFor(me?.color ?? 0) }} aria-hidden="true" /><span className="text-[12px]" style={{ color: colorFor(me?.color ?? 0) }}>{colorName(me?.color ?? 0)}</span>
+            </button>
+            <button className="btn text-left !py-3 !flex items-center gap-2" onClick={() => setSheet("theme")}>
+              App theme color… <span className="w-3 h-3 flex-none bg-primary" aria-hidden="true" /><span className="text-[12px] text-primary">{themeName(themeColor)}</span>
             </button>
             <button className="btn text-left !py-3" onClick={() => setSheet("language")}>
               Language… <span className="text-dim text-[12px] ml-1">{nativeName(myLang)}{translateTo && canTranslate ? ` → ${nativeName(translateTo)}` : ""}</span>
@@ -771,9 +789,10 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
       )}
 
       {sheet === "color" && (
-        <Sheet title="Your color" onClose={() => setSheet(null)}>
+        <Sheet title="Your name color" onClose={() => setSheet(null)}>
           <p className="text-[13px] text-dim mb-3">
-            Pick how your name shows in #{room}. Your earlier messages here change too. Colors someone here is using right now are taken.
+            Pick how your name shows in #{room}. Everyone here sees it, and your earlier messages here change too. Colors someone here is using right now are taken.
+            To change the color of buttons and highlights instead, use App theme color in the room menu.
           </p>
           <div className="grid grid-cols-4 gap-2">
             {PALETTE.map((c, i) => {
@@ -796,6 +815,55 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
           </div>
         </Sheet>
       )}
+
+      {sheet === "theme" && (() => {
+        const current = themeFor(themeColor).primary;
+        const custom = themeName(themeColor) === "Custom";
+        return (
+          <Sheet title="App theme color" onClose={() => setSheet(null)}>
+            <p className="text-[13px] text-dim mb-3">
+              Changes the color of buttons, links and highlights everywhere in Flare on this device. Only you see it.
+              Your name color in the room stays the same.
+            </p>
+            <div className="grid grid-cols-4 gap-2">
+              {THEME_PRESETS.map((p) => {
+                const on = (themeColor ?? DEFAULT_THEME) === p.hex;
+                return (
+                  <button
+                    key={p.hex}
+                    className={`flex flex-col items-center gap-1 py-2 px-1 border bg-transparent text-inherit cursor-pointer ${on ? "border-text" : "border-line hover:border-dim"}`}
+                    aria-pressed={on}
+                    aria-label={`${p.name}${on ? ", your theme color" : ""}`}
+                    onClick={() => pickTheme(p.hex)}
+                  >
+                    <span className="w-7 h-7" style={{ background: p.hex }} aria-hidden="true" />
+                    <span className="text-[11px] truncate max-w-full" style={{ color: themeFor(p.hex).primary }}>{on ? "Yours" : p.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <label className={`mt-3 flex items-center gap-3 px-3 py-2 border cursor-pointer ${custom ? "border-text" : "border-line hover:border-dim"}`}>
+              <input
+                type="color"
+                className="w-9 h-9 p-0 border-0 bg-transparent cursor-pointer flex-none"
+                value={normalizeHex(themeColor) ?? DEFAULT_THEME}
+                onChange={(e) => pickTheme(e.target.value)}
+                aria-label="Pick any color"
+              />
+              <span className="flex-1 text-[13px]">{custom ? "Your own color" : "Pick any color…"}</span>
+              {custom && <span className="text-[12px] text-dim">{current}</span>}
+            </label>
+            {custom && current !== normalizeHex(themeColor) && (
+              <p className="text-[12px] text-dim mt-2">That color is very dark, so it's lightened a little to keep links and headings readable.</p>
+            )}
+            <div className="flex items-center gap-2 mt-4">
+              <span className="flex-1" />
+              <button className="btn primary" onClick={() => setSheet(null)}>Done</button>
+              {themeColor && <button className="btn" onClick={() => pickTheme(null)}>Back to orange</button>}
+            </div>
+          </Sheet>
+        );
+      })()}
 
       {sheet === "language" && (
         <Sheet title="Language" onClose={() => setSheet(null)}>

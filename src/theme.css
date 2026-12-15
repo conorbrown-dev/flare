@@ -10,6 +10,8 @@
   --text: #e6e7e9;
   --text-dim: #8d939b;
   --focus: #ffc48a;
+  /* Text on a filled primary button. src/lib/theme.ts changes these five when someone picks a theme color. */
+  --on-primary: #fff;
   font-family: "Segoe UI", system-ui, sans-serif;
   font-size: 14px;
   color: var(--text);
@@ -34,7 +36,7 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
 }
 .btn:hover { border-color: var(--primary); }
 .btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); font-weight: 600; }
 .btn.primary:hover { background: var(--primary-hover); }
 .btn:disabled { opacity: 0.4; cursor: default; }
 
@@ -80,10 +82,10 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
 ::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-button:single-button { display: block; width: 15px; height: 15px; background-color: transparent; border: 0; background-repeat: no-repeat; background-position: center; }
 ::-webkit-scrollbar-button:single-button:vertical:decrement {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cpath d='M1 7 5 3 9 7' fill='none' stroke='%23f57c1f' stroke-width='1.6'/%3E%3C/svg%3E");
+  background-image: var(--arrow-up, url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cpath d='M1 7 5 3 9 7' fill='none' stroke='%23f57c1f' stroke-width='1.6'/%3E%3C/svg%3E"));
 }
 ::-webkit-scrollbar-button:single-button:vertical:increment {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cpath d='M1 3 5 7 9 3' fill='none' stroke='%23f57c1f' stroke-width='1.6'/%3E%3C/svg%3E");
+  background-image: var(--arrow-down, url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cpath d='M1 3 5 7 9 3' fill='none' stroke='%23f57c1f' stroke-width='1.6'/%3E%3C/svg%3E"));
 }
 ::-webkit-scrollbar-button:single-button:hover { background-color: transparent; }
 /* Mod rows: description expands on hover, icon slot, tag colors */
@@ -138,9 +140,9 @@ h2 { margin: 0; font-size: 13px; letter-spacing: 0.12em; text-transform: upperca
 .tb-btn::before, .tb-btn::after { content: ""; position: absolute; width: 6px; height: 6px; opacity: 0; transition: opacity 0.12s, transform 0.15s; }
 .tb-btn::before { top: 4px; left: 8px; border-top: 1px solid var(--primary); border-left: 1px solid var(--primary); transform: translate(-3px, -3px); }
 .tb-btn::after { bottom: 4px; right: 8px; border-bottom: 1px solid var(--primary); border-right: 1px solid var(--primary); transform: translate(3px, 3px); }
-.tb-btn:hover { color: var(--text); background: rgba(245, 124, 31, 0.14); }
+.tb-btn:hover { color: var(--text); background: color-mix(in srgb, var(--primary) 14%, transparent); }
 .tb-btn:hover::before, .tb-btn:hover::after { opacity: 1; transform: none; }
-.tb-btn:active { background: rgba(245, 124, 31, 0.28); }
-.tb-btn.close:hover { background: var(--primary); color: #fff; }
-.tb-btn.close:hover::before, .tb-btn.close:hover::after { border-color: #fff; }
+.tb-btn:active { background: color-mix(in srgb, var(--primary) 28%, transparent); }
+.tb-btn.close:hover { background: var(--primary); color: var(--on-primary); }
+.tb-btn.close:hover::before, .tb-btn.close:hover::after { border-color: var(--on-primary); }
 .tb-btn.close { clip-path: polygon(0 0, 100% 0, 100% 100%, 8px 100%, 0 calc(100% - 8px)); }

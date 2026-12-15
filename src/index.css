@@ -16,6 +16,7 @@
   --color-text: var(--text);
   --color-dim: var(--text-dim);
   --color-focus: var(--focus);
+  --color-on-primary: var(--on-primary);
 }
 
 @layer base {

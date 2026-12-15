@@ -89,3 +89,7 @@ export function seenOrbits(room: string): Record<string, number> {
   } catch { return {}; }
 }
 export const saveSeenOrbits = (room: string, seen: Record<string, number>) => set(local, `chat.seen.${room}`, JSON.stringify(seen));
+
+// The app's theme color (the accent that's orange by default). Per device, for every room.
+export const savedTheme = () => get(local, "chat.theme");
+export const saveTheme = (hex: string | null) => set(local, "chat.theme", hex);
