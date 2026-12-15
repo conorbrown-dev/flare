@@ -36,6 +36,49 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
   const box = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const draftBeforeEdit = useRef("");
+  // Text selected in the box: shows the bold and italic buttons.
+  const [hasSelection, setHasSelection] = useState(false);
+  const syncSelection = () => {
+    const el = box.current;
+    setHasSelection(!!el && document.activeElement === el && el.selectionEnd > el.selectionStart);
+  };
+  useEffect(() => {
+    document.addEventListener("selectionchange", syncSelection);
+    return () => document.removeEventListener("selectionchange", syncSelection);
+  }, []);
+
+  /**
+   * Wraps the selected text in ** (bold) or _ (italic), or takes the marks off if it
+   * already has them. With nothing selected it adds an empty pair, cursor in the middle.
+   */
+  function toggleFormat(mark: "**" | "_") {
+    const el = box.current;
+    if (!el) return;
+    let start = el.selectionStart;
+    let end = el.selectionEnd;
+    // Spaces picked up by a double-tap stay outside the marks, or the formatting wouldn't apply.
+    while (start < end && /\s/.test(text[start])) start++;
+    while (end > start && /\s/.test(text[end - 1])) end--;
+    const before = text.slice(0, start);
+    const inner = text.slice(start, end);
+    const after = text.slice(end);
+    let next: string;
+    let from: number;
+    let kept = inner; // the selected words, which stay selected afterwards
+    if (before.endsWith(mark) && after.startsWith(mark)) {
+      next = before.slice(0, -mark.length) + inner + after.slice(mark.length);
+      from = start - mark.length;
+    } else if (inner.length >= mark.length * 2 && inner.startsWith(mark) && inner.endsWith(mark)) {
+      kept = inner.slice(mark.length, -mark.length);
+      next = before + kept + after;
+      from = start;
+    } else {
+      next = before + mark + inner + mark + after;
+      from = start + mark.length;
+    }
+    setText(next);
+    requestAnimationFrame(() => { el.focus(); el.setSelectionRange(from, from + kept.length); syncSelection(); });
+  }
 
   async function attach(file: File) {
     setPreparing(true);
@@ -137,6 +180,14 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
           {image && <button className="chip" onClick={() => setImage(null)}>Remove</button>}
         </div>
       )}
+      {hasSelection && (
+        <div className="flex items-center gap-1 px-1 pb-1.5" role="toolbar" aria-label="Format the selected text">
+          {/* preventDefault keeps the box focused, so the selection survives the tap */}
+          <button className="chip !px-3 !py-1 font-bold" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => toggleFormat("**")} aria-label="Bold" title="Bold (Ctrl+B)">B</button>
+          <button className="chip !px-3 !py-1 italic font-serif" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => toggleFormat("_")} aria-label="Italic" title="Italic (Ctrl+I)">I</button>
+          <span className="text-[11.5px] text-dim pl-1.5 truncate">or type **bold** and _italic_</span>
+        </div>
+      )}
       <div className="flex items-end gap-1">
         {!editing && (
           <>
@@ -154,12 +205,19 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
           value={text}
           maxLength={MAX + 200}
           onChange={(e) => setText(e.target.value)}
+          onSelect={syncSelection}
+          onKeyUp={syncSelection}
+          onPointerUp={syncSelection}
+          onBlur={() => setHasSelection(false)}
           onPaste={(e) => {
             const file = imageFromTransfer(e.clipboardData);
             if (file && !editing) { e.preventDefault(); attach(file); }
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !touchFirst()) { e.preventDefault(); submit(); }
+            const mod = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey;
+            if (mod && (e.key === "b" || e.key === "B")) { e.preventDefault(); toggleFormat("**"); }
+            else if (mod && (e.key === "i" || e.key === "I")) { e.preventDefault(); toggleFormat("_"); }
+            else if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !touchFirst()) { e.preventDefault(); submit(); }
             else if (e.key === "Escape" && editing) { e.preventDefault(); onCancelEdit(); }
             else if (e.key === "ArrowUp" && !text && !editing && !image) { e.preventDefault(); onEditLast(); }
           }}

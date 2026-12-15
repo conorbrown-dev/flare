@@ -9,6 +9,7 @@
 // `npm run vapid-keys`), and VAPID_SUBJECT, a contact address for the push
 // services (an https:// URL of this site, or a mailto: address).
 import crypto from "node:crypto";
+import { plainText } from "../shared/format.js";
 
 export const PUSH_LIMITS = {
   perRoom: 200, // subscriptions kept per room
@@ -142,8 +143,9 @@ export async function sendPush(vapid, sub, payload, { fetchImpl = fetch, timeout
 
 /** What a phone shows for a new message. */
 export function messageNotification(room, message, orbitName = null) {
-  let body = message.text ?? "";
-  if (message.kind === "image") body = message.text ? `📷 ${message.text}` : "📷 sent an image";
+  const text = message.text ? plainText(message.text) : ""; // no ** or _ marks on the lock screen
+  let body = text;
+  if (message.kind === "image") body = text ? `📷 ${text}` : "📷 sent an image";
   else if (message.kind === "gif") body = "sent a GIF";
   if (body.length > PUSH_LIMITS.body) body = `${body.slice(0, PUSH_LIMITS.body - 1)}…`;
   // Messages in the main orbit look as they always did; others name their orbit and open it.

@@ -7,24 +7,28 @@ import type { Me, Message } from "../lib/types";
 import { QUICK_REACTIONS } from "./EmojiPicker";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { Blurred } from "./Blurred";
+import { parseFormatting, type FormatNode } from "../../shared/format.js";
 
-const URL_RE = /(https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"])/g;
-
-/** Plain text with web links made clickable. Never renders HTML from the message. */
-function Linkified({ text }: { text: string }) {
-  const parts: ReactNode[] = [];
-  let last = 0;
-  for (const m of text.matchAll(URL_RE)) {
-    if (m.index! > last) parts.push(text.slice(last, m.index));
-    parts.push(
-      <a key={m.index} href={m[0]} target="_blank" rel="noopener noreferrer nofollow" className="text-primary underline underline-offset-2 break-all">
-        {m[0]}
-      </a>,
-    );
-    last = m.index! + m[0].length;
-  }
-  parts.push(text.slice(last));
-  return <>{parts}</>;
+/**
+ * The message text with **bold**, *italic* and clickable web links. Built from React
+ * elements only, so a message can never inject HTML.
+ */
+function Formatted({ text }: { text: string }) {
+  const render = (nodes: FormatNode[], path: string): ReactNode[] =>
+    nodes.map((n, i) => {
+      const key = `${path}.${i}`;
+      if (typeof n === "string") return n;
+      if ("link" in n) {
+        return (
+          <a key={key} href={n.link} target="_blank" rel="noopener noreferrer nofollow" className="text-primary underline underline-offset-2 break-all">
+            {n.link}
+          </a>
+        );
+      }
+      if ("bold" in n) return <strong key={key} className="font-bold">{render(n.bold, key)}</strong>;
+      return <em key={key} className="italic">{render(n.italic, key)}</em>;
+    });
+  return <>{render(parseFormatting(text), "f")}</>;
 }
 
 const time = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -91,8 +95,8 @@ export const MessageItem = memo(function MessageItem({
             )}
             :
           </span>
-          {m.kind === "text" && shownText && (jumbo ? <span className="text-4xl leading-tight align-middle">{shownText}</span> : <Linkified text={shownText} />)}
-          {m.kind !== "text" && shownText && <Linkified text={shownText} />}
+          {m.kind === "text" && shownText && (jumbo ? <span className="text-4xl leading-tight align-middle">{shownText}</span> : <Formatted text={shownText} />)}
+          {m.kind !== "text" && shownText && <Formatted text={shownText} />}
         </div>
         <span className="flex-none text-[11px] text-dim tabular-nums" title={new Date(m.createdAt).toLocaleString()}>
           {m.pending ? "sending…" : time(m.createdAt)}

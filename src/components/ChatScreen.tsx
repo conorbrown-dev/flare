@@ -16,6 +16,7 @@ import { Composer, type ComposerHandle } from "./Composer";
 import { EmojiPicker } from "./EmojiPicker";
 import { MessageItem } from "./MessageItem";
 import { Sheet } from "./Sheet";
+import { plainText } from "../../shared/format.js";
 
 type Toast = { id: string; text: string; tone?: "error" };
 
@@ -41,10 +42,12 @@ const dayLabel = (ms: number) => {
   return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric", year: d.getFullYear() === today.getFullYear() ? undefined : "numeric" });
 };
 
-function preview(m: Message) {
-  if (m.kind === "image") return m.text ? `📷 ${m.text}` : "📷 sent an image";
+/** A message as one line of plain text (notifications, the delete prompt), without ** or _ marks. */
+function preview(m: Pick<Message, "kind" | "text">) {
+  const text = m.text ? plainText(m.text) : "";
+  if (m.kind === "image") return text ? `📷 ${text}` : "📷 sent an image";
   if (m.kind === "gif") return "sent a GIF";
-  return m.text ?? "";
+  return text;
 }
 
 const MAIN = "main";
