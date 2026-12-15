@@ -33,6 +33,8 @@ To try it on your phone during development, open `http://<your-computer's-LAN-IP
 | `DEEPL_API_KEY` | — | Turns on translation using DeepL instead (keys ending in `:fx` use the free API). Used only if no Anthropic key is set. |
 | `ROOM_TTL_DAYS` | `0` (never) | If set, rooms with no activity for this many days are deleted. |
 | `NOTIFY_TOKENS` | — | Room tokens for the notification endpoint, as `room=token` pairs separated by commas. See below. |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | — | Turn on lock-screen notifications (Web Push). Make a pair with `npm run vapid-keys`. Keep the private key secret; changing the pair means everyone turns lock-screen notifications on again. |
+| `VAPID_SUBJECT` | `https://` + `RAILWAY_PUBLIC_DOMAIN` | Contact address the push services see: this site's `https://` address or a `mailto:` address. |
 
 ## Posting into a room with a token (notifications)
 
@@ -76,7 +78,7 @@ Replies: `201 {"id", "seq", "room"}` on success, `401` for a missing or wrong to
 
 **Rotating a token:** for the owner's token, use **Make a new token** in the room menu. For a `NOTIFY_TOKENS` token, make a new one, replace it in the variable and redeploy; the old one stops working at once. To switch over without a gap, list both for a while (`work-notifications=NEW,work-notifications=OLD`), then remove the old one.
 
-Notifications still need the room open in a browser tab or as a home-screen app (see Notifications below); Flare doesn't send push notifications to closed tabs.
+Agent posts are also sent as lock-screen notifications to devices that turned them on for the room (see below).
 
 ## How each requirement is met
 
@@ -84,6 +86,7 @@ Notifications still need the room open in a browser tab or as a home-screen app 
 - **Pasted text and images.** Paste an image anywhere (or attach / drag-drop one). Photos are resized to 1600px and re-encoded as WebP/JPEG in the browser before sending; GIFs are sent untouched (max about 2.5 MB).
 - **GIFs.** The GIF button searches GIPHY through the server, so your API key never reaches browsers. Pasting a GIF link from GIPHY (including normal `giphy.com/gifs/...` page links), Tenor, Imgur or KLIPY sends it as a GIF. Tenor isn't offered as a search source because Google shut down the Tenor API in 2026.
 - **Notifications.** A one-time prompt in the chat (or the 🔔 in the header) turns on system notifications for new messages and for people leaving. They appear whenever you're not looking at the chat, and each new message alerts again. ⋮ → "Send a test notification" shows one immediately — if that doesn't appear, the computer's own notification settings (or Do Not Disturb / Focus) are hiding Chrome's notifications. "X left the room" also appears as an in-app notice, and the tab title shows an unread count.
+- **Lock-screen notifications (Web Push).** With the VAPID keys set, turning notifications on also subscribes the device to Web Push for that room (people who already had notifications on see a one-time "even when your phone is locked" offer, and ⋮ has an on/off switch). The server then sends each new message, from people or from the agent endpoint, through Apple's, Google's or Mozilla's push service, encrypted so only that device can read it (RFC 8291, signed with VAPID, RFC 8292). Nobody gets a push for their own messages, and a device that has the room on screen gets none. ⋮ → "Test lock-screen notification (10 s)" sends one after ten seconds, so there's time to lock the phone. Works in Chrome, Edge and Firefox, and on iPhone/iPad only in the home-screen app (iOS 16.4+). Subscriptions are saved per room and dropped when the push service says they're gone.
 - **Order.** The server stamps every message with an increasing sequence number and everyone sorts by it, so all screens show the same order. Messages you send while offline are queued and sent in order on reconnect, without duplicates.
 - **`Name:` in a rainbow color.** Each person gets one of red, orange, yellow, green, blue, indigo, violet — the least-used one in the room — and keeps it if they rejoin.
 - **Emoji.** Insert emoji in the message box, and react to any message (yours or others') by tapping it. Tap a reaction to add or remove yours.
@@ -103,6 +106,7 @@ Notifications still need the room open in a browser tab or as a home-screen app 
 
 ```
 server/index.js     HTTP (room lookup, GIF search, static files) + WebSocket handling, rate limits
+server/push.js      Web Push: encryption, VAPID signing, sending
 server/rooms.js     Room rules: create/join, passwords, ordering, edit, delete, reactions
 server/db.js        Saving rooms and messages to SQLite
 server/translate.js Translation through Claude or DeepL (plus a fake one for tests)

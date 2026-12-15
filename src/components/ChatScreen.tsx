@@ -1,10 +1,10 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { colorFor } from "../lib/colors";
-import { notificationPermission, notify, notifyNow, requestNotifications } from "../lib/notify";
+import { existingPushSubscription, notificationPermission, notify, notifyNow, pushSupported, requestNotifications, subscribePush } from "../lib/notify";
 import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "../lib/languages";
 import { prepareImage } from "../lib/media";
 import {
-  notificationsWanted, savedPrimaryLanguage, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted, uid,
+  notificationsWanted, pushWanted, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted, uid,
 } from "../lib/storage";
 import type { Message } from "../lib/types";
 import { useChat, type ChatEvent } from "../lib/useChat";
@@ -52,6 +52,15 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
     return !notifyOn && notificationPermission() === "default";
   });
   const dismissOffer = () => { setOfferNotify(false); try { localStorage.setItem("chat.notifyOffered", "1"); } catch { /* ignore */ } };
+  // Lock-screen notifications (Web Push) for this room on this device.
+  const [pushKey, setPushKey] = useState<string | null>(null); // the server's key; null = push not set up there
+  const [pushOn, setPushOn] = useState(() => notifyOn && pushWanted(room));
+  const pushOnRef = useRef(pushOn);
+  pushOnRef.current = pushOn;
+  const [pushOfferDismissed, setPushOfferDismissed] = useState(() => {
+    try { return !!localStorage.getItem(`chat.pushOffered.${room}`); } catch { return false; }
+  });
+  const dismissPushOffer = () => { setPushOfferDismissed(true); try { localStorage.setItem(`chat.pushOffered.${room}`, "1"); } catch { /* ignore */ } };
   const [dragging, setDragging] = useState(false);
   const deletedByMe = useRef(false);
   const deletedBy = useRef("");
@@ -62,7 +71,10 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
   const [canTranslate, setCanTranslate] = useState(false);
   const [chosen, setChosen] = useState<Record<string, string>>({}); // message id -> language picked by this reader
   useEffect(() => {
-    fetch("/api/config").then((r) => r.json()).then((c) => setCanTranslate(!!c.translation)).catch(() => {});
+    fetch("/api/config").then((r) => r.json()).then((c) => {
+      setCanTranslate(!!c.translation);
+      setPushKey(typeof c.pushKey === "string" ? c.pushKey : null);
+    }).catch(() => {});
   }, []);
 
   const toast = useCallback((text: string, tone?: "error") => {
@@ -75,7 +87,8 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
     const away = document.visibilityState !== "visible" || !document.hasFocus();
     if (e.type === "message") {
       if (away) setUnread((n) => n + 1);
-      notify(`${e.message.name} · #${room}`, preview(e.message), `room-${room}`);
+      // With lock-screen notifications on, the server's push shows this one (once).
+      if (!pushOnRef.current) notify(`${e.message.name} · #${room}`, preview(e.message), `room-${room}`);
     } else if (e.type === "leave") {
       toast(`${e.member.name} left the room`);
       notify(`#${room}`, `${e.member.name} left the room`, `room-${room}-presence`);
@@ -84,6 +97,10 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
     } else if (e.type === "error") {
       if (e.request === "translate" && e.id) setChosen((c) => { const { [e.id!]: _, ...rest } = c; return rest; });
       toast(e.message, "error");
+    } else if (e.type === "push_test_result") {
+      if (e.result !== "sent") toast(e.result === "gone"
+        ? "This device's push subscription has expired. Turn lock-screen notifications off and on again."
+        : "The push service didn't take the test. Try again in a minute.", "error");
     } else if (e.type === "deleted") {
       deletedBy.current = e.by;
       notify(`#${room}`, `${e.by} deleted this room`);
@@ -91,6 +108,39 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
   }, [room, toast]);
 
   const chat = useChat({ room, name, password, onEvent });
+
+  // Lock-screen notifications were on: hand this device's subscription to the chat,
+  // which sends it on every join. If the browser dropped it, offer to turn it on again.
+  useEffect(() => {
+    if (!pushKey || !pushOn) return;
+    let cancelled = false;
+    existingPushSubscription(pushKey).then((sub) => {
+      if (cancelled) return;
+      if (sub) chat.setPush(sub);
+      else { setPushOn(false); setPushWanted(room, false); }
+    });
+    return () => { cancelled = true; };
+  }, [pushKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const canPush = !!pushKey && pushSupported();
+
+  /** Turns on lock-screen notifications. Must run straight from a tap (iPhone requires it). */
+  async function enablePush(): Promise<boolean> {
+    if (!pushKey) return false;
+    try {
+      const sub = await subscribePush(pushKey);
+      chat.setPush(sub);
+      setPushWanted(room, true); setPushOn(true); dismissPushOffer();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function disablePush() {
+    chat.stopPush();
+    setPushWanted(room, false); setPushOn(false);
+  }
   const { status, me, members, messages, system } = chat;
 
   // The page background lives above this screen (in App); keep it in sync with the room.
@@ -214,6 +264,7 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
   async function toggleNotifications() {
     const permission = notificationPermission();
     if (notifyOn) {
+      if (pushOn) disablePush();
       setNotificationsWanted(false); setNotifyOn(false);
       return toast("Notifications off");
     }
@@ -226,6 +277,11 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
       );
     }
     if (permission === "denied") return toast("Notifications are blocked for this site. Allow them in your browser's site settings.", "error");
+    // Where the browser supports it, subscribing to push asks for permission too, in the same tap.
+    if (canPush && await enablePush()) {
+      setNotificationsWanted(true); setNotifyOn(true); dismissOffer();
+      return toast("Notifications on, including when your phone is locked or Flare is closed.");
+    }
     if (await requestNotifications()) {
       setNotificationsWanted(true); setNotifyOn(true); dismissOffer();
       toast("Notifications on. You'll get them for new messages and people leaving whenever you're not looking at this chat.");
@@ -241,6 +297,25 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
     toast(shown
       ? "Test sent. If no pop-up appeared, your computer is hiding Chrome's notifications: check Notifications in your system settings and any Do Not Disturb or Focus mode."
       : "Chrome refused to show a notification. Check this site's notification setting in Chrome.", shown ? undefined : "error");
+  }
+
+  async function togglePush() {
+    setSheet(null);
+    if (pushOn) { disablePush(); return toast("Lock-screen notifications off for this room. You'll still get them while Flare is open."); }
+    if (await enablePush()) {
+      if (!notifyOn) { setNotificationsWanted(true); setNotifyOn(true); dismissOffer(); }
+      toast("Lock-screen notifications on. Messages here will reach you while your phone is locked or Flare is closed.");
+    } else {
+      toast(notificationPermission() === "denied"
+        ? "Notifications are blocked for this site. Allow them in your settings, then try again."
+        : "This device didn't allow lock-screen notifications.", "error");
+    }
+  }
+
+  function testPush() {
+    setSheet(null);
+    chat.testPush(10_000);
+    toast("A test is on its way in 10 seconds. Lock your phone or switch apps now.");
   }
 
   async function shareLink() {
@@ -313,6 +388,14 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
           <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="12" cy="19" r="1.8" /></svg>
         </button>
       </header>
+
+      {notifyOn && canPush && !pushOn && !pushOfferDismissed && status === "open" && (
+        <div className="flex-none flex items-center gap-2 px-3 py-2 text-[13px] bg-panel/90 border-b border-line" role="region" aria-label="Lock-screen notifications">
+          <span className="flex-1">Get notifications even when your phone is locked or Flare is closed?</span>
+          <button className="btn primary !py-1 !px-3 !min-h-0" onClick={togglePush}>Turn on</button>
+          <button className="chip" onClick={dismissPushOffer}>Not now</button>
+        </div>
+      )}
 
       {offerNotify && status === "open" && (
         <div className="flex-none flex items-center gap-2 px-3 py-2 text-[13px] bg-panel/90 border-b border-line" role="region" aria-label="Notifications">
@@ -420,8 +503,16 @@ export function ChatScreen({ room, name, password, onJoinError, onDeleted, onBac
             <button className="btn text-left !py-3" onClick={() => { setSheet(null); toggleNotifications(); }}>
               {notifyOn ? "Turn notifications off" : "Turn notifications on"}
             </button>
+            {canPush && (
+              <button className="btn text-left !py-3" onClick={togglePush}>
+                {pushOn ? "Turn lock-screen notifications off" : "Turn lock-screen notifications on"}
+              </button>
+            )}
             {notifyOn && (
               <button className="btn text-left !py-3" onClick={testNotification}>Send a test notification</button>
+            )}
+            {pushOn && (
+              <button className="btn text-left !py-3" onClick={testPush}>Test lock-screen notification (10 s)</button>
             )}
             <a className="btn text-left !py-3 no-underline" href="/">Leave room</a>
             {me?.isOwner && (

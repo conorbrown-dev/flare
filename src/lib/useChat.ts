@@ -9,7 +9,9 @@ export type ChatEvent =
   | { type: "join" | "leave"; member: Member }
   | { type: "error"; message: string; request?: string; id?: string }
   | { type: "deleted"; by: string }
-  | { type: "background"; by: string; background: string | null };
+  | { type: "background"; by: string; background: string | null }
+  | { type: "push_subscribed" }
+  | { type: "push_test_result"; result: "sent" | "gone" | "failed" };
 
 type Options = {
   room: string;
@@ -47,6 +49,11 @@ export function useChat({ room, name, password, onEvent }: Options) {
   const stopped = useRef(false); // true after a fatal error or room deletion
   const outbox = useRef(new Map<string, Message>()); // tempId -> our unconfirmed message
   const lastSeq = useRef(0);
+  // This device's Web Push subscription for the room, re-sent on every (re)join so the
+  // server knows which connection belongs to which device.
+  const pushSub = useRef<PushSubscriptionJSON | null>(null);
+  const pendingUnsub = useRef<string | null>(null); // a turn-off that couldn't be sent yet
+  const looking = () => document.visibilityState === "visible" && document.hasFocus();
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
@@ -100,6 +107,8 @@ export function useChat({ room, name, password, onEvent }: Options) {
             const known = new Set(server.filter((m) => m.authorId === msg.you.authorId).map((m) => m.tempId));
             for (const id of known) if (id) outbox.current.delete(id);
             setMessages(ordered([...server, ...outbox.current.values()]));
+            if (pendingUnsub.current) { sock.send(JSON.stringify({ type: "push_unsubscribe", endpoint: pendingUnsub.current })); pendingUnsub.current = null; }
+            if (pushSub.current) sock.send(JSON.stringify({ type: "push_subscribe", subscription: pushSub.current, looking: looking() }));
             for (const m of outbox.current.values()) {
               if (!m.failed) sock.send(JSON.stringify({ type: "send", tempId: m.tempId, kind: m.kind, text: m.text, src: m.src, lang: m.lang, translateTo: m.sentLang }));
             }
@@ -134,12 +143,19 @@ export function useChat({ room, name, password, onEvent }: Options) {
             setAgentTokenSetAt(msg.createdAt ?? null);
             setNewAgentToken(msg.token ?? null);
             break;
+          case "push_subscribed":
+            onEventRef.current({ type: "push_subscribed" });
+            break;
+          case "push_test_result":
+            onEventRef.current({ type: "push_test_result", result: msg.result });
+            break;
           case "room_deleted":
             stopped.current = true;
             setStatus("deleted");
             onEventRef.current({ type: "deleted", by: msg.by });
             break;
           case "error": {
+            if (msg.request === "push_subscribe") pushSub.current = null;
             if (msg.request === "join") {
               const transient = msg.code === "server_error";
               if (!transient) {
@@ -181,16 +197,30 @@ export function useChat({ room, name, password, onEvent }: Options) {
       }
     };
 
+    // Tell the server whether the chat is on screen, so it doesn't push to a device that's looking.
+    const reportLooking = () => {
+      const s = ws.current;
+      if (pushSub.current && s?.readyState === WebSocket.OPEN && joined.current) s.send(JSON.stringify({ type: "looking", looking: looking() }));
+    };
+
     setStatus("connecting");
     connect();
     window.addEventListener("online", wake);
     document.addEventListener("visibilitychange", wake);
+    document.addEventListener("visibilitychange", reportLooking);
+    window.addEventListener("focus", reportLooking);
+    window.addEventListener("blur", reportLooking);
+    window.addEventListener("pagehide", reportLooking);
     return () => {
       stopped.current = true;
       clearTimeout(timer);
       clearInterval(pinger);
       window.removeEventListener("online", wake);
       document.removeEventListener("visibilitychange", wake);
+      document.removeEventListener("visibilitychange", reportLooking);
+      window.removeEventListener("focus", reportLooking);
+      window.removeEventListener("blur", reportLooking);
+      window.removeEventListener("pagehide", reportLooking);
       ws.current?.close();
       ws.current = null;
     };
@@ -239,5 +269,17 @@ export function useChat({ room, name, password, onEvent }: Options) {
     createAgentToken: () => raw({ type: "create_agent_token" }) || offline(),
     revokeAgentToken: () => raw({ type: "revoke_agent_token" }) || offline(),
     forgetNewAgentToken: () => setNewAgentToken(null),
+    /** Turns on lock-screen notifications for this room on this device (sent now if connected, else on join). */
+    setPush: (subscription: PushSubscriptionJSON) => {
+      pushSub.current = subscription;
+      if (pendingUnsub.current === subscription.endpoint) pendingUnsub.current = null;
+      raw({ type: "push_subscribe", subscription, looking: looking() });
+    },
+    stopPush: () => {
+      const endpoint = pushSub.current?.endpoint;
+      pushSub.current = null;
+      if (endpoint && !raw({ type: "push_unsubscribe", endpoint })) pendingUnsub.current = endpoint;
+    },
+    testPush: (delayMs: number) => raw({ type: "push_test", delayMs }) || offline(),
   };
 }

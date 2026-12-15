@@ -36,6 +36,17 @@ const SCHEMA = `
     reactions  TEXT NOT NULL DEFAULT '[]'
   );
   CREATE INDEX IF NOT EXISTS messages_by_room ON messages (room, seq);
+
+  -- Web Push: devices that asked for notifications from a room (see server/push.js).
+  CREATE TABLE IF NOT EXISTS push_subs (
+    room       TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
+    endpoint   TEXT NOT NULL,
+    p256dh     TEXT NOT NULL,
+    auth       TEXT NOT NULL,
+    author_id  TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (room, endpoint)
+  );
 `;
 
 // Reactions are Map(emoji -> Map(authorId -> name)) in memory; stored as JSON pairs.
@@ -72,6 +83,10 @@ export class Db {
       updateMessage: q("UPDATE messages SET text = ?, edited_at = ?, reactions = ?, translations = ? WHERE id = ?"),
       deleteMessage: q("DELETE FROM messages WHERE id = ?"),
       staleRooms: q("SELECT name FROM rooms WHERE last_activity < ?"),
+      getPushSubs: q("SELECT * FROM push_subs WHERE room = ? ORDER BY created_at"),
+      savePushSub: q(`INSERT INTO push_subs (room, endpoint, p256dh, auth, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?)
+                      ON CONFLICT (room, endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, author_id = excluded.author_id, created_at = excluded.created_at`),
+      deletePushSub: q("DELETE FROM push_subs WHERE room = ? AND endpoint = ?"),
     };
   }
 
@@ -88,6 +103,9 @@ export class Db {
       colors: new Map(Object.entries(JSON.parse(row.colors))),
       background: row.background ?? null,
       agentToken: row.agent_token_hash ? { hash: Buffer.from(row.agent_token_hash), createdAt: row.agent_token_created } : null,
+      pushSubs: new Map(this.q.getPushSubs.all(name).map((s) => [s.endpoint, {
+        endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth, authorId: s.author_id, createdAt: s.created_at,
+      }])),
       messages: this.q.getMessages.all(name).map((m) => ({
         id: m.id,
         seq: m.seq,
@@ -123,6 +141,14 @@ export class Db {
 
   saveAgentToken(room) {
     this.q.saveAgentToken.run(room.agentToken?.hash ?? null, room.agentToken?.createdAt ?? null, room.name);
+  }
+
+  savePushSub(room, sub) {
+    this.q.savePushSub.run(room.name, sub.endpoint, sub.p256dh, sub.auth, sub.authorId, sub.createdAt);
+  }
+
+  deletePushSub(room, endpoint) {
+    this.q.deletePushSub.run(room.name, endpoint);
   }
 
   /** Adds a message and drops any trimmed ones in a single transaction. */

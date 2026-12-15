@@ -10,9 +10,55 @@ export const notificationsSupported = () =>
 export const notificationPermission = (): NotificationPermission | "unsupported" =>
   notificationsSupported() ? Notification.permission : "unsupported";
 
+let swReg: ServiceWorkerRegistration | null = null;
+
 export async function registerServiceWorker() {
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
-  try { await navigator.serviceWorker.register("/sw.js"); } catch { /* notifications fall back to the page */ }
+  try { swReg = await navigator.serviceWorker.register("/sw.js"); } catch { /* notifications fall back to the page */ }
+}
+
+// ---- Web Push: notifications while the phone is locked or Flare is closed ----
+// Works in Chrome, Firefox and Edge, and on iPhone/iPad only in a home-screen app (iOS 16.4+).
+
+export const pushSupported = () =>
+  typeof window !== "undefined" && window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window;
+
+const keyBytes = (key: string) => {
+  const b64 = key.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (key.length % 4)) % 4);
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+};
+
+const sameKey = (sub: PushSubscription, key: string) => {
+  const current = sub.options?.applicationServerKey;
+  if (!current) return true; // the browser doesn't say; assume it's ours
+  const a = new Uint8Array(current), b = keyBytes(key);
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+};
+
+/** This browser's existing push subscription for the server's key, or null. Needs no tap. */
+export async function existingPushSubscription(key: string): Promise<PushSubscriptionJSON | null> {
+  if (!pushSupported()) return null;
+  try {
+    const reg = swReg ?? (await navigator.serviceWorker.getRegistration());
+    const sub = await reg?.pushManager.getSubscription();
+    if (!sub || !sameKey(sub, key)) return null;
+    return sub.toJSON();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Asks the browser for a push subscription (and for notification permission if needed).
+ * Call this straight from a tap: iPhone only allows it in response to one.
+ */
+export async function subscribePush(key: string): Promise<PushSubscriptionJSON> {
+  // Use the registration we already have, so the tap still counts when subscribe() runs.
+  const reg = swReg ?? (await navigator.serviceWorker.ready);
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && !sameKey(sub, key)) { await sub.unsubscribe(); sub = null; }
+  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(key) });
+  return sub.toJSON();
 }
 
 export async function requestNotifications(): Promise<boolean> {

@@ -7,6 +7,7 @@ import { RoomStore, ChatError, publicMessage, LIMITS, normalizeRoomName } from "
 import { Db } from "./db.js";
 import { createTranslator, isLanguage } from "./translate.js";
 import { parseNotifyTokens, tokenAllows, bearerToken, readJson, buildNotification, NOTIFY_LIMITS } from "./notify.js";
+import { loadVapid, cleanSubscription, sendPush, messageNotification } from "./push.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const GIPHY_API_KEY = process.env.GIPHY_API_KEY ?? "";
@@ -22,6 +23,14 @@ const store = new RoomStore(db);
 const translator = createTranslator();
 // Room tokens for POST /api/rooms/<room>/messages (see server/notify.js).
 const notifyTokens = parseNotifyTokens(process.env.NOTIFY_TOKENS);
+// Web Push (notifications on a locked phone). Off unless VAPID keys are set.
+const vapid = loadVapid({
+  publicKey: process.env.VAPID_PUBLIC_KEY,
+  privateKey: process.env.VAPID_PRIVATE_KEY,
+  subject: process.env.VAPID_SUBJECT || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : undefined),
+});
+// Tests only: push "services" on these hosts are allowed (over plain http too).
+const PUSH_TEST_HOSTS = String(process.env.PUSH_TEST_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
 
 // ---------- HTTP: room lookup, GIF search, built client ----------
 
@@ -91,7 +100,7 @@ function serveStatic(req, res) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   try {
-    if (url.pathname === "/api/config") return json(res, 200, { giphy: !!GIPHY_API_KEY, translation: translator.enabled });
+    if (url.pathname === "/api/config") return json(res, 200, { giphy: !!GIPHY_API_KEY, translation: translator.enabled, pushKey: vapid?.publicKey ?? null });
     const notifyMatch = /^\/api\/rooms\/([^/]+)\/messages$/.exec(url.pathname);
     if (notifyMatch) return await handleNotify(req, res, decodeURIComponent(notifyMatch[1]));
     if (url.pathname.startsWith("/api/rooms/")) {
@@ -165,7 +174,42 @@ async function handleNotify(req, res, rawRoom) {
   bucket.tokens -= 1;
   const message = store.postNotification(target, built);
   broadcast(target, { type: "message", message: publicMessage(message) });
+  pushToRoom(target, message);
   return json(res, 201, { id: message.id, seq: message.seq, room: name });
+}
+
+// ---------- Web Push: notifications for devices that aren't looking ----------
+
+// Per connection: the push endpoint of the device (if it turned push on) and
+// whether the chat is on screen right now. A device looking at the room gets no push.
+const connPush = new WeakMap(); // ws -> { endpoint, looking }
+
+function deviceIsLooking(room, endpoint) {
+  for (const ws of room.connections.keys()) {
+    const p = connPush.get(ws);
+    if (p?.endpoint === endpoint && p.looking && ws.readyState === ws.OPEN) return true;
+  }
+  return false;
+}
+
+async function pushTo(roomName, sub, payload) {
+  const result = await sendPush(vapid, sub, payload);
+  if (result === "gone") {
+    const room = store.get(roomName);
+    if (room?.pushSubs.get(sub.endpoint) === sub) store.removePushSub(room, sub.endpoint);
+  }
+  return result;
+}
+
+/** Pushes a new message to every subscribed device in the room, except the sender's and any on screen. */
+function pushToRoom(room, message) {
+  if (!vapid || room.pushSubs.size === 0) return;
+  const payload = messageNotification(room.name, message);
+  for (const sub of room.pushSubs.values()) {
+    if (sub.authorId === message.authorId) continue;
+    if (deviceIsLooking(room, sub.endpoint)) continue;
+    pushTo(room.name, sub, payload).catch((err) => console.error("push:", err));
+  }
 }
 
 // ---------- WebSocket: the chat itself ----------
@@ -221,6 +265,8 @@ function translateMessage(room, message, to, requester = null) {
       }
     });
 }
+
+const pushTestAt = new Map(); // endpoint -> last test push time
 
 // Wrong-password attempts per IP+room: 5 tries, then a 60 second lockout.
 const attempts = new Map();
@@ -297,7 +343,45 @@ wss.on("connection", (ws, req) => {
         const message = store.post(room, member, msg);
         if (message.sentLang && translator.enabled) message.translating = new Set([message.sentLang]);
         broadcast(room, { type: "message", message: publicMessage(message) });
+        pushToRoom(room, message);
         if (message.sentLang) { message.translating?.clear(); translateMessage(room, message, message.sentLang); }
+        return;
+      }
+      if (msg.type === "push_subscribe") {
+        if (!vapid) throw new ChatError("invalid", "Lock-screen notifications aren't set up on this server.");
+        const sub = cleanSubscription(msg.subscription, PUSH_TEST_HOSTS);
+        if (!sub) throw new ChatError("invalid", "This browser's push subscription wasn't usable.");
+        store.addPushSub(room, member, sub);
+        connPush.set(ws, { endpoint: sub.endpoint, looking: !!msg.looking });
+        return send(ws, { type: "push_subscribed", endpoint: sub.endpoint });
+      }
+      if (msg.type === "push_unsubscribe") {
+        const endpoint = typeof msg.endpoint === "string" ? msg.endpoint : connPush.get(ws)?.endpoint;
+        const sub = endpoint && room.pushSubs.get(endpoint);
+        // Only the person who subscribed a device can turn it off.
+        if (sub && sub.authorId === member.authorId) store.removePushSub(room, endpoint);
+        connPush.delete(ws);
+        return send(ws, { type: "push_unsubscribed" });
+      }
+      if (msg.type === "looking") {
+        const p = connPush.get(ws);
+        if (p) p.looking = !!msg.looking;
+        return;
+      }
+      if (msg.type === "push_test") {
+        // Sends a test push to this device after a delay, so there's time to lock the phone.
+        const p = connPush.get(ws);
+        const sub = p && room.pushSubs.get(p.endpoint);
+        if (!vapid || !sub || sub.authorId !== member.authorId) throw new ChatError("invalid", "Turn on lock-screen notifications for this room first.");
+        if (pushTestAt.get(sub.endpoint) > Date.now() - 30_000) throw new ChatError("rate_limited", "One test every 30 seconds.");
+        pushTestAt.set(sub.endpoint, Date.now());
+        const delayMs = Math.max(0, Math.min(30_000, Number(msg.delayMs) || 0));
+        const roomName = room.name;
+        setTimeout(() => {
+          pushTo(roomName, sub, { title: "Flare test", body: `Lock-screen notifications from #${roomName} are working.`, tag: `test-${roomName}`, url: `/${roomName}` })
+            .then((result) => send(ws, { type: "push_test_result", result }))
+            .catch((err) => console.error("push test:", err));
+        }, delayMs).unref();
         return;
       }
       if (msg.type === "edit") {
@@ -382,6 +466,7 @@ setInterval(() => {
   store.sweep({ idleMs: 30 * 60_000, ttlMs: ROOM_TTL_MS });
   for (const [k, a] of attempts) if (a.until < Date.now() && a.count === 0) attempts.delete(k);
   for (const [k, f] of notifyFailures) if (f.until < Date.now()) notifyFailures.delete(k);
+  for (const [k, at] of pushTestAt) if (at < Date.now() - 60_000) pushTestAt.delete(k);
 }, 10 * 60_000).unref();
 
 // Close the database cleanly when Railway stops the old container during a deploy.
@@ -395,7 +480,7 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
 }
 
 server.listen(PORT, () => {
-  console.log(`Flare server on http://localhost:${PORT}${GIPHY_API_KEY ? "" : " (GIF search off: set GIPHY_API_KEY)"}${translator.enabled ? ` (translation: ${translator.provider})` : " (translation off: set ANTHROPIC_API_KEY or DEEPL_API_KEY)"}`);
+  console.log(`Flare server on http://localhost:${PORT}${GIPHY_API_KEY ? "" : " (GIF search off: set GIPHY_API_KEY)"}${translator.enabled ? ` (translation: ${translator.provider})` : " (translation off: set ANTHROPIC_API_KEY or DEEPL_API_KEY)"}${vapid ? " (web push on)" : " (web push off: set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)"}`);
 });
 
 export { server, store };

@@ -46,6 +46,10 @@ export const savePassword = (room: string, pw: string | null) => set(session, `c
 export const notificationsWanted = () => get(local, "chat.notify") === "1";
 export const setNotificationsWanted = (on: boolean) => set(local, "chat.notify", on ? "1" : "0");
 
+// Lock-screen (Web Push) notifications are turned on per room.
+export const pushWanted = (room: string) => get(local, `chat.push.${room}`) === "1";
+export const setPushWanted = (room: string, on: boolean) => set(local, `chat.push.${room}`, on ? "1" : null);
+
 // Language settings: what you write and read in, and what to send your messages as.
 export const savedPrimaryLanguage = () => get(local, "chat.lang");
 export const savePrimaryLanguage = (code: string) => set(local, "chat.lang", code);

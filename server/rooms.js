@@ -1,5 +1,6 @@
 // Room state and rules. Rooms in use are kept in memory for speed; every change
 // is also written to the database (server/db.js) so rooms survive restarts.
+import { PUSH_LIMITS } from "./push.js";
 import crypto from "node:crypto";
 import { isLanguage } from "./translate.js";
 
@@ -89,6 +90,7 @@ class Room {
     this.colorByAuthor = saved?.colors ?? new Map(); // keeps someone's color if they rejoin
     this.background = saved?.background ?? null; // custom background image (data URL); null = default space scene
     this.agentToken = saved?.agentToken ?? null; // { hash, createdAt }: lets an agent post here; set by the owner
+    this.pushSubs = saved?.pushSubs ?? new Map(); // endpoint -> { endpoint, p256dh, auth, authorId, createdAt }: Web Push devices
   }
 
   get hasPassword() { return this.password !== null; }
@@ -411,6 +413,27 @@ export class RoomStore {
     room.lastActivity = Date.now();
     this.db?.saveBackground(room);
     return room.background;
+  }
+
+  /**
+   * Remembers a device's Web Push subscription for this room (`sub` already
+   * checked by cleanSubscription). Keeps the newest few per person and per room.
+   */
+  addPushSub(room, member, sub) {
+    const entry = { ...sub, authorId: member.authorId, createdAt: Date.now() };
+    room.pushSubs.delete(sub.endpoint); // re-adding moves it to the newest
+    room.pushSubs.set(sub.endpoint, entry);
+    this.db?.savePushSub(room, entry);
+    const mine = [...room.pushSubs.values()].filter((s) => s.authorId === member.authorId);
+    for (const old of mine.slice(0, Math.max(0, mine.length - PUSH_LIMITS.perAuthor))) this.removePushSub(room, old.endpoint);
+    for (const old of [...room.pushSubs.values()].slice(0, Math.max(0, room.pushSubs.size - PUSH_LIMITS.perRoom))) this.removePushSub(room, old.endpoint);
+    return entry;
+  }
+
+  removePushSub(room, endpoint) {
+    if (!room.pushSubs.delete(endpoint)) return false;
+    this.db?.deletePushSub(room, endpoint);
+    return true;
   }
 
   deleteRoom(room, member) {
