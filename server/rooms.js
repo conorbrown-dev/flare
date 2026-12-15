@@ -18,7 +18,7 @@ export const LIMITS = {
   channelName: 32,
   reactionsPerMessage: 20,
   translationsPerMessage: 8, // cached languages kept per message
-  colors: 7, // rainbow: red, orange, yellow, green, blue, indigo, violet
+  colors: 16, // 0-6 are the original rainbow; see src/lib/colors.ts for the full palette
 };
 
 // Hosts that GIF links may point at. Tenor's search API is gone, but links to
@@ -147,12 +147,26 @@ class Room {
     return false;
   }
 
-  /** Returns [color, isNew]. Someone keeps the same color whenever they come back. */
+  /**
+   * Returns [color, isNew]. Someone keeps the same color whenever they come back.
+   * A newcomer gets a random color that nobody here now, and nobody with messages
+   * still in the room's history, is using. If every color is taken that way, any
+   * color nobody here now has; if even those run out, one of the least-used.
+   */
   pickColor(authorId) {
     if (this.colorByAuthor.has(authorId)) return [this.colorByAuthor.get(authorId), false];
-    const used = new Array(LIMITS.colors).fill(0);
-    for (const m of this.members()) used[m.color]++;
-    const color = used.indexOf(Math.min(...used));
+    const palette = [...Array(LIMITS.colors).keys()];
+    const here = this.members().map((m) => m.color);
+    const recent = new Set(here);
+    for (const m of this.messages) recent.add(this.colorByAuthor.get(m.authorId) ?? m.color);
+    let choices = palette.filter((c) => !recent.has(c));
+    if (!choices.length) choices = palette.filter((c) => !here.includes(c));
+    if (!choices.length) {
+      const used = palette.map((c) => here.filter((h) => h === c).length);
+      const least = Math.min(...used);
+      choices = palette.filter((c) => used[c] === least);
+    }
+    const color = choices[crypto.randomInt(choices.length)];
     this.colorByAuthor.set(authorId, color);
     return [color, true];
   }
@@ -518,6 +532,25 @@ export class RoomStore {
     if (!room.pushSubs.delete(endpoint)) return false;
     this.db?.deletePushSub(room, endpoint);
     return true;
+  }
+
+  /**
+   * Someone picks their own color. It can't be one that another person in the
+   * room right now is using. Their earlier messages change to the new color too.
+   */
+  setColor(room, member, { color }) {
+    if (!Number.isInteger(color) || color < 0 || color >= LIMITS.colors) throw new ChatError("invalid", "That isn't one of Flare's colors.");
+    for (const m of room.connections.values()) {
+      if (m.authorId !== member.authorId && m.color === color) throw new ChatError("color_taken", `${m.name} is using that color right now.`);
+    }
+    room.colorByAuthor.set(member.authorId, color);
+    for (const m of room.connections.values()) if (m.authorId === member.authorId) m.color = color;
+    for (const s of room.shares.values()) if (s.authorId === member.authorId) s.color = color;
+    for (const msg of room.messages) if (msg.authorId === member.authorId) msg.color = color;
+    room.lastActivity = Date.now();
+    this.db?.saveColors(room);
+    this.db?.recolorMessages(room, member.authorId, color);
+    return color;
   }
 
   /** Moves one of the member's connections to another orbit (what they see and get messages from). */

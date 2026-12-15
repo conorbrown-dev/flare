@@ -742,6 +742,10 @@ wss.on("connection", (ws, req) => {
         const background = store.setBackground(room, member, msg);
         return broadcast(room, { type: "room_updated", background, by: member.name });
       }
+      if (msg.type === "set_color") {
+        const color = store.setColor(room, member, msg);
+        return broadcast(room, { type: "recolor", authorId: member.authorId, color, members: room.members(), shares: [...room.shares.values()].map(publicShare) });
+      }
       if (msg.type === "passkeys_off") {
         // Removes the passkeys this person added to the room (the passkey itself stays in their password manager).
         db.deleteAuthorPasskeys(room.name, member.authorId);

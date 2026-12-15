@@ -151,6 +151,7 @@ export class Db {
                       ON CONFLICT (room, endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, author_id = excluded.author_id, created_at = excluded.created_at`),
       deletePushSub: q("DELETE FROM push_subs WHERE room = ? AND endpoint = ?"),
       savePreview: q("UPDATE messages SET preview = ? WHERE id = ?"),
+      recolorMessages: q("UPDATE messages SET color = ? WHERE room = ? AND author_id = ?"),
       getSession: q("SELECT * FROM room_sessions WHERE room = ? AND device = ?"),
       saveSession: q(`INSERT INTO room_sessions (room, device, pw_version, author_id, created_at, last_used) VALUES (?, ?, ?, ?, ?, ?)
                       ON CONFLICT (room, device) DO UPDATE SET pw_version = excluded.pw_version, author_id = excluded.author_id, last_used = excluded.last_used`),
@@ -223,6 +224,11 @@ export class Db {
 
   saveColors(room) {
     this.q.saveColors.run(JSON.stringify(Object.fromEntries(room.colorByAuthor)), room.name);
+  }
+
+  /** Someone changed their color: their earlier messages in the room change with it. */
+  recolorMessages(room, authorId, color) {
+    this.q.recolorMessages.run(color, room.name, authorId);
   }
 
   saveBackground(room) {

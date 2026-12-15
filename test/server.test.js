@@ -346,3 +346,58 @@ test("config reports whether translation is available", async () => {
   const cfg = await (await fetch(`${BASE}/api/config`)).json();
   assert.equal(cfg.translation, true);
 });
+
+test("newcomers get a color nobody in the room is using", async () => {
+  const name = room();
+  const people = [];
+  const colors = new Set();
+  for (let i = 0; i < 10; i++) {
+    const c = await client();
+    const j = await c.join(name, `P${i}`);
+    assert.equal(j.type, "joined");
+    assert.ok(Number.isInteger(j.you.color) && j.you.color >= 0 && j.you.color < 16);
+    assert.ok(!colors.has(j.you.color), `P${i} got a color already in use`);
+    colors.add(j.you.color);
+    people.push(c);
+  }
+  for (const c of people) await c.close();
+});
+
+test("people can pick their own color; others' colors are taken; old messages follow", async () => {
+  const name = room();
+  const a = await client();
+  const ja = await a.join(name, "Ann");
+  a.send({ type: "send", tempId: "t1", kind: "text", text: "hello" });
+  await a.next("message");
+  const b = await client();
+  const jb = await b.join(name, "Ben");
+
+  // Ben can't take Ann's color.
+  b.send({ type: "set_color", color: ja.you.color });
+  const taken = await b.next("error");
+  assert.equal(taken.code, "color_taken");
+  assert.match(taken.message, /Ann/);
+
+  // Not a real color.
+  b.send({ type: "set_color", color: 99 });
+  assert.equal((await b.next("error")).code, "invalid");
+
+  // Ann picks a free color: everyone hears, and her old message changes with it.
+  const free = [...Array(16).keys()].find((c) => c !== ja.you.color && c !== jb.you.color);
+  a.send({ type: "set_color", color: free });
+  const ra = await a.next("recolor");
+  const rb = await b.next("recolor");
+  assert.equal(ra.color, free);
+  assert.equal(rb.authorId, ja.you.authorId);
+  assert.equal(rb.members.find((m) => m.authorId === ja.you.authorId).color, free);
+
+  // New messages use it, and history shows it after a rejoin.
+  a.send({ type: "send", tempId: "t2", kind: "text", text: "again" });
+  assert.equal((await a.next("message")).message.color, free);
+  await a.close();
+  const a2 = await client(a.clientId);
+  const again = await a2.join(name, "Ann");
+  assert.equal(again.you.color, free, "Ann keeps her chosen color");
+  assert.ok(again.messages.filter((m) => m.authorId === ja.you.authorId).every((m) => m.color === free));
+  await a2.close(); await b.close();
+});

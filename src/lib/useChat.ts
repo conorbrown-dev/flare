@@ -20,6 +20,8 @@ export type ChatEvent =
   | { type: "orbit"; kind: "create" | "rename" | "delete"; id: string; name: string; old?: string; by: string; authorId: string; mine: boolean }
   /** This tab now shows another orbit (after switching, or because the one on screen was deleted). */
   | { type: "orbit_view"; channel: string }
+  /** Someone picked a new color (their messages and name change with it). */
+  | { type: "recolor"; authorId: string; color: number }
   /** The owner signed out every other saved device (this many). */
   | { type: "devices_signed_out"; devices: number };
 
@@ -229,6 +231,20 @@ export function useChat({ room, name, password, announce, channel: initialChanne
             onEventRef.current({ type: msg.event, member: msg.member });
             break;
           }
+          case "recolor": { // someone picked a new color: their messages, name and shares change with it
+            const { authorId, color } = msg;
+            setMembers(msg.members ?? []);
+            if (msg.shares) setShares(msg.shares);
+            const cur = meRef.current;
+            if (cur && cur.authorId === authorId) {
+              meRef.current = { ...cur, color };
+              setMe(meRef.current);
+              for (const [id, m] of outbox.current) outbox.current.set(id, { ...m, color });
+            }
+            setMessages((list) => list.map((m) => (m.authorId === authorId && m.color !== color ? { ...m, color } : m)));
+            onEventRef.current({ type: "recolor", authorId, color });
+            break;
+          }
           case "left":
             leaving.current?.();
             break;
@@ -422,6 +438,7 @@ export function useChat({ room, name, password, announce, channel: initialChanne
     deleteOrbit: (id: string) => raw({ type: "delete_orbit", id }) || offline(),
     deleteRoom: () => raw({ type: "delete_room" }) || offline(),
     setBackground: (src: string | null) => raw({ type: "set_background", src }) || offline(),
+    setColor: (color: number) => raw({ type: "set_color", color }) || offline(),
     createAgentToken: () => raw({ type: "create_agent_token" }) || offline(),
     revokeAgentToken: () => raw({ type: "revoke_agent_token" }) || offline(),
     forgetNewAgentToken: () => setNewAgentToken(null),

@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { colorFor } from "../lib/colors";
+import { colorFor, colorName, PALETTE } from "../lib/colors";
 import { existingPushSubscription, notificationPermission, notify, notifyNow, pushSupported, requestNotifications, subscribePush } from "../lib/notify";
 import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "../lib/languages";
 import { prepareImage } from "../lib/media";
@@ -60,7 +60,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   const [unread, setUnread] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
-  const [sheet, setSheet] = useState<null | "members" | "menu" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
+  const [sheet, setSheet] = useState<null | "members" | "menu" | "color" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
   const [orbitDraft, setOrbitDraft] = useState("");
   // Orbits: what this tab shows and the room's list, kept in refs for the event handler below.
   const orbitsRef = useRef<Orbit[]>([]);
@@ -142,6 +142,8 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
     } else if (e.type === "leave") {
       toast(`${e.member.name} left the room`);
       notify(`#${room}`, `${e.member.name} left the room`, `room-${room}-presence`);
+    } else if (e.type === "recolor") {
+      if (e.authorId === myIdRef.current) toast(`Your color is now ${colorName(e.color).toLowerCase()}.`);
     } else if (e.type === "devices_signed_out") {
       toast(e.devices === 1 ? "Signed out 1 other device." : `Signed out ${e.devices} other devices.`);
     } else if (e.type === "background") {
@@ -517,7 +519,9 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
           </h1>
           <p className="text-[12px] text-dim truncate">
             {status === "open" ? `${members.length} here${chat.me ? ` · you're ` : ""}` : status === "reconnecting" ? "Reconnecting…" : "Connecting…"}
-            {status === "open" && me && <span style={{ color: colorFor(me.color) }}>{me.name}</span>}
+            {status === "open" && me && (
+              <button className="bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2" style={{ color: colorFor(me.color) }} onClick={() => setSheet("color")} aria-label={`${me.name}, change your color`} title="Change your color">{me.name}</button>
+            )}
           </p>
         </div>
         {screen.supported && status === "open" && (
@@ -686,6 +690,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
                   <span className="font-semibold truncate" style={{ color: colorFor(m.color) }}>{m.name}</span>
                   {chat.orbits.length > 1 && m.channel && <span className="text-[12px] text-dim truncate">in {orbitLabel(m.channel)}</span>}
                 </span>
+                {m.authorId === me?.authorId && <button className="chip flex-none" onClick={() => setSheet("color")}>Color</button>}
                 {m.authorId === me?.authorId && <span className="tag">you</span>}
               </li>
             ))}
@@ -703,6 +708,9 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
             <button className="btn text-left !py-3" onClick={toggleScreenShare}>
               {screen.sharing ? "Stop sharing your screen" : "Share your screen"}
               {!screen.supported && <span className="text-dim text-[12px] ml-1">computer only</span>}
+            </button>
+            <button className="btn text-left !py-3 !flex items-center gap-2" onClick={() => setSheet("color")}>
+              Your color… <span className="w-3 h-3 flex-none" style={{ background: colorFor(me?.color ?? 0) }} aria-hidden="true" /><span className="text-[12px]" style={{ color: colorFor(me?.color ?? 0) }}>{colorName(me?.color ?? 0)}</span>
             </button>
             <button className="btn text-left !py-3" onClick={() => setSheet("language")}>
               Language… <span className="text-dim text-[12px] ml-1">{nativeName(myLang)}{translateTo && canTranslate ? ` → ${nativeName(translateTo)}` : ""}</span>
@@ -759,6 +767,33 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
             </p>
           )}
           {me?.isOwner && <p className="text-[12px] text-dim mt-3">You started this room, so you can change its background, give AI agents a token to post here, or delete it.</p>}
+        </Sheet>
+      )}
+
+      {sheet === "color" && (
+        <Sheet title="Your color" onClose={() => setSheet(null)}>
+          <p className="text-[13px] text-dim mb-3">
+            Pick how your name shows in #{room}. Your earlier messages here change too. Colors someone here is using right now are taken.
+          </p>
+          <div className="grid grid-cols-4 gap-2">
+            {PALETTE.map((c, i) => {
+              const mine = me?.color === i;
+              const holder = members.find((m) => m.color === i && m.authorId !== me?.authorId);
+              return (
+                <button
+                  key={c.hex}
+                  className={`flex flex-col items-center gap-1 py-2 px-1 border bg-transparent text-inherit ${mine ? "border-text" : "border-line"} ${holder ? "opacity-40 cursor-not-allowed" : "cursor-pointer hover:border-dim"}`}
+                  disabled={!!holder || status !== "open"}
+                  aria-pressed={mine}
+                  aria-label={`${c.name}${mine ? ", your color" : holder ? `, ${holder.name} is using it` : ""}`}
+                  onClick={() => { if (!mine) chat.setColor(i); setSheet(null); }}
+                >
+                  <span className="w-7 h-7" style={{ background: c.hex }} aria-hidden="true" />
+                  <span className="text-[11px] truncate max-w-full" style={{ color: c.hex }}>{mine ? "Yours" : holder ? holder.name : c.name}</span>
+                </button>
+              );
+            })}
+          </div>
         </Sheet>
       )}
 
