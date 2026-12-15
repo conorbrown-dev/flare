@@ -36,6 +36,7 @@ To try it on your phone during development, open `http://<your-computer's-LAN-IP
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | — | Turn on lock-screen notifications (Web Push). Make a pair with `npm run vapid-keys`. Keep the private key secret; changing the pair means everyone turns lock-screen notifications on again. |
 | `VAPID_SUBJECT` | `https://` + `RAILWAY_PUBLIC_DOMAIN` | Contact address the push services see: this site's `https://` address or a `mailto:` address. |
 | `LINK_PREVIEWS` | on | Set to `off` to stop fetching link previews. |
+| `PASSKEY_RP_ID` | the site's host name | The domain passkeys are tied to. Leave unset unless the site moves behind another domain (passkeys only work on the domain they were made on). |
 | `TURN_KEY_ID`, `TURN_KEY_API_TOKEN` | — | Optional relay for screen sharing (a Cloudflare Realtime TURN key). Without them, sharing uses free public STUN servers only. |
 
 ## Posting into a room with a token (notifications)
@@ -95,6 +96,9 @@ On a computer, the screen button in a room's header (or "Share your screen" in t
 ## How each requirement is met
 
 - **`/room_name` creates or joins.** Visiting a path asks the server whether the room exists. New room → you pick a name and an optional password, and you become its owner. Existing open room → straight in (or a name prompt the first time). Existing password room → a password prompt; the server checks it with scrypt, and 5 wrong tries from one IP lock that room for a minute. Room names are letters, numbers, `-` and `_`, up to 40 characters, lower-cased.
+- **Staying signed in to password rooms.** Each browser gets a random device key in an `HttpOnly` cookie (page scripts can't read it; the server stores only its SHA-256). Once a device gets into a password room, it can open that room again without the password, also after the phone locks or iOS/Android closes the home-screen app, for 30 days after it last opened the room (each visit starts the 30 days again). Leave room signs that device out, the room's owner can sign out every other device (⋮ → Sign out saved devices…), and every remembered sign-in ends if the room's password changes or the room is deleted.
+- **Face ID or fingerprint (passkeys).** In a password room, ⋮ → "Open with Face ID or fingerprint" adds a passkey (WebAuthn) for that room. Later, the password prompt shows "Use Face ID or fingerprint", which signs the device in without the password. The private key stays on the phone or in its password manager (iCloud Keychain, Google Password Manager), so it can also work on the person's other devices; the server keeps only the public key and checks a signature over a one-time challenge, the site's domain, and that the device checked a face, fingerprint or screen lock (`server/webauthn.js`, no extra packages). Works in Safari and the home-screen app on iPhone/iPad (iOS 16+), Chrome on Android, and desktop browsers with Touch ID, Windows Hello or a phone nearby. ⋮ → "Turn off Face ID or fingerprint" removes that person's passkeys for the room (the passkey entry itself is deleted in the phone's password settings). Passkeys stop working if the room's password changes, and the owner's "Sign out saved devices" removes everyone else's.
+- **Bold and italic.** Write `**bold**` and `*italic*` or `_italic_` (Markdown style), or select words and press **B** / **I** above the message box (Ctrl/⌘+B and +I on a keyboard). Markers inside words and links stay as typed (`snake_case`, `2*3*4`), `\*` keeps a literal star, and the text is never treated as HTML. Notifications show the words without the markers.
 - **Pasted text and images.** Paste an image anywhere (or attach / drag-drop one). Photos are resized to 1600px and re-encoded as WebP/JPEG in the browser before sending; GIFs are sent untouched (max about 2.5 MB).
 - **GIFs.** The GIF button searches GIPHY through the server, so your API key never reaches browsers. Pasting a GIF link from GIPHY (including normal `giphy.com/gifs/...` page links), Tenor, Imgur or KLIPY sends it as a GIF. Tenor isn't offered as a search source because Google shut down the Tenor API in 2026.
 - **Notifications.** A one-time prompt in the chat (or the 🔔 in the header) turns on system notifications for new messages and for people leaving. They appear whenever you're not looking at the chat, and each new message alerts again. ⋮ → "Send a test notification" shows one immediately — if that doesn't appear, the computer's own notification settings (or Do Not Disturb / Focus) are hiding Chrome's notifications. "X left the room" also appears as an in-app notice, and the tab title shows an unread count.
@@ -129,6 +133,9 @@ server/rooms.js     Room rules: create/join, passwords, ordering, edit, delete, 
 server/db.js        Saving rooms and messages to SQLite
 server/translate.js Translation through Claude or DeepL (plus a fake one for tests)
 server/notify.js    Room tokens and message checks for the notification endpoint
+server/sessions.js  Remembered sign-ins for password rooms (device cookie)
+server/webauthn.js  Passkeys: checking Face ID / fingerprint sign-ins
+shared/format.js    **bold** and _italic_ parsing, shared by server and browser
 src/components/SpaceBackground.tsx  The animated space scene (canvas)
 src/lib/useChat.ts  WebSocket connection, reconnecting, message order, unsent-message queue
 src/components/     ChatScreen, MessageItem, Composer, EmojiPicker, GifPicker, Sheet

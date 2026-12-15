@@ -2,13 +2,16 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Backdrop } from "./components/Backdrop";
 import { ChatScreen } from "./components/ChatScreen";
 import { lastVisited, type RecentRoom } from "./lib/recentRooms";
+import { passkeyErrorMessage, passkeysSupported, prepareUnlock, unlockWithPasskey } from "./lib/passkeys";
 import { forgetRooms, markJoinPress, recentRooms, savedName, savedPassword, saveName, savePassword, takeJoinPress } from "./lib/storage";
 
 const ROOM_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const ORBIT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const slug = (s: string) => s.trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9_-]/g, "").replace(/^[-_]+/, "").slice(0, 40);
 
-type RoomInfo = { name: string; exists: boolean; hasPassword: boolean };
+// unlocked: this device signed in to the password room recently, so no password needed.
+// passkeys: someone added a Face ID / fingerprint passkey to the room.
+type RoomInfo = { name: string; exists: boolean; hasPassword: boolean; unlocked?: boolean; passkeys?: boolean };
 type Phase =
   | { at: "checking" }
   | { at: "form"; info: RoomInfo; error?: string }
@@ -80,7 +83,7 @@ function RecentRooms() {
         const r = await fetch(`/api/rooms/${encodeURIComponent(room)}`);
         if (!r.ok) return [room, "unknown"] as const;
         const info: RoomInfo = await r.json();
-        return [room, !info.exists ? "gone" : info.hasPassword ? "locked" : "open"] as const;
+        return [room, !info.exists ? "gone" : info.hasPassword && !info.unlocked ? "locked" : "open"] as const;
       } catch {
         return [room, "unknown"] as const;
       }
@@ -132,6 +135,28 @@ function JoinForm({ info, error, onJoin }: { info: RoomInfo; error?: string; onJ
   const [password, setPassword] = useState("");
   const creating = !info.exists;
   const needsPassword = info.exists && info.hasPassword;
+  // Face ID / fingerprint: the challenge is fetched ahead, because Safari only shows Face ID straight from a tap.
+  const canPasskey = needsPassword && !!info.passkeys && passkeysSupported();
+  const [unlock, setUnlock] = useState<Awaited<ReturnType<typeof prepareUnlock>> | null>(null);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  const refreshUnlock = () => prepareUnlock(info.name).then(setUnlock, () => setUnlock(null));
+  useEffect(() => { if (canPasskey) refreshUnlock(); }, [canPasskey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const openWithPasskey = async () => {
+    if (!unlock) return;
+    if (!name.trim()) { setPasskeyError("Enter your name first."); return; }
+    setPasskeyBusy(true);
+    setPasskeyError(null);
+    try {
+      await unlockWithPasskey(info.name, unlock);
+      onJoin(name.trim().replace(/\s+/g, " "), null);
+    } catch (err) {
+      setPasskeyError(passkeyErrorMessage(err));
+      refreshUnlock(); // each challenge works once
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim() || (needsPassword && !password)) return;
@@ -150,6 +175,7 @@ function JoinForm({ info, error, onJoin }: { info: RoomInfo; error?: string; onJ
         </p>
       </div>
       {error && <p className="error text-sm" role="alert">{error}</p>}
+      {passkeyError && <p className="error text-sm" role="alert">{passkeyError}</p>}
       <form onSubmit={submit} className="flex flex-col gap-3">
         <label className="field">
           <span className="field-label">Your name</span>
@@ -182,6 +208,11 @@ function JoinForm({ info, error, onJoin }: { info: RoomInfo; error?: string; onJ
         <button className="btn primary !py-2.5" disabled={!name.trim() || (needsPassword && !password)}>
           {creating ? "Create room" : "Join room"}
         </button>
+        {canPasskey && (
+          <button type="button" className="btn !py-2.5" onClick={openWithPasskey} disabled={!unlock || passkeyBusy}>
+            {passkeyBusy ? "Checking…" : "Use Face ID or fingerprint"}
+          </button>
+        )}
       </form>
       <a href="/" className="text-[12px] text-dim self-center hover:text-primary">Choose a different room</a>
     </Frame>
@@ -217,7 +248,8 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
       // Came here by a recent room's Join button: that counts as pressing "Join room".
       const pressed = takeJoinPress(room);
       // Open rooms let you straight in if we already know your name.
-      if (!error && info.exists && name && (!info.hasPassword || pw)) return setPhase({ at: "chat", name, password: pw, announce: pressed });
+      // Password rooms too, when this device has the password or signed in recently (info.unlocked).
+      if (!error && info.exists && name && (!info.hasPassword || pw || info.unlocked)) return setPhase({ at: "chat", name, password: pw, announce: pressed });
       setPhase({ at: "form", info, error });
     } catch {
       setPhase({ at: "unreachable" });

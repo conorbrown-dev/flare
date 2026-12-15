@@ -1,14 +1,17 @@
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-import { RoomStore, ChatError, publicMessage, LIMITS, normalizeRoomName, DEFAULT_CHANNEL } from "./rooms.js";
+import { RoomStore, ChatError, publicMessage, LIMITS, normalizeRoomName, DEFAULT_CHANNEL, authorIdFor } from "./rooms.js";
 import { Db } from "./db.js";
 import { createTranslator, isLanguage } from "./translate.js";
 import { parseNotifyTokens, tokenAllows, bearerToken, readJson, buildNotification, NOTIFY_LIMITS } from "./notify.js";
 import { loadVapid, cleanSubscription, sendPush, messageNotification } from "./push.js";
 import { createLinkPreviewer, firstUrl } from "./linkPreview.js";
+import { createSessions, deviceOf, ensureDevice, passwordVersion, SESSION_IDLE_DAYS } from "./sessions.js";
+import { createChallenges, verifyRegistration, verifyAssertion, ALGORITHMS, PASSKEY_LIMITS } from "./webauthn.js";
 import { newConnId, publicShare, cleanRtc, rtcAllowed, rtcBucket, createIceProvider, SHARE_LIMITS } from "./screenShare.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
@@ -23,6 +26,9 @@ const DIST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist
 const db = new Db(process.env.DATABASE_FILE ?? path.join(DATA_DIR, "flare.db"));
 const store = new RoomStore(db);
 const translator = createTranslator();
+// Remembered sign-ins to password rooms (server/sessions.js), and passkey challenges (server/webauthn.js).
+const sessions = createSessions(db);
+const challenges = createChallenges();
 // Room tokens for POST /api/rooms/<room>/messages (see server/notify.js).
 const notifyTokens = parseNotifyTokens(process.env.NOTIFY_TOKENS);
 // Web Push (notifications on a locked phone). Off unless VAPID keys are set.
@@ -132,9 +138,19 @@ const server = http.createServer(async (req, res) => {
     if (notifyMatch) return await handleNotify(req, res, decodeURIComponent(notifyMatch[1]));
     const imageMatch = /^\/api\/link-image\/([0-9a-f]{32})$/.exec(url.pathname);
     if (imageMatch) return serveLinkImage(res, imageMatch[1]);
+    const passkeyMatch = /^\/api\/rooms\/([^/]+)\/passkeys(\/options|\/unlock)?$/.exec(url.pathname);
+    if (passkeyMatch) return await handlePasskeys(req, res, decodeURIComponent(passkeyMatch[1]), passkeyMatch[2] ?? "");
     if (url.pathname.startsWith("/api/rooms/")) {
       const info = store.info(decodeURIComponent(url.pathname.slice("/api/rooms/".length)));
-      return info ? json(res, 200, info) : json(res, 400, { error: "Room names use letters, numbers, - and _ (max 40)." });
+      if (!info) return json(res, 400, { error: "Room names use letters, numbers, - and _ (max 40)." });
+      // Every browser gets its device cookie here, before it opens the room's WebSocket.
+      const device = ensureDevice(req, res);
+      if (info.exists && info.hasPassword) {
+        const room = store.get(info.name);
+        info.unlocked = sessions.valid(room, device); // this device can open it without the password
+        info.passkeys = db.roomPasskeys(room.name, passwordVersion(room)).length > 0;
+      }
+      return json(res, 200, info);
     }
     if (url.pathname === "/api/gifs") {
       if (!GIPHY_API_KEY) return json(res, 200, { enabled: false, results: [] });
@@ -148,6 +164,112 @@ const server = http.createServer(async (req, res) => {
     json(res, 502, { error: "Something went wrong." });
   }
 });
+
+// ---------- Passkeys: open a password room with Face ID or a fingerprint ----------
+
+const passkeyFailures = new Map(); // ip -> { count, until }: 10 failed passkey checks, then a minute's lockout
+
+/** The site's own host name, which passkeys are tied to (PASSKEY_RP_ID overrides it). */
+function rpIdOf(req) {
+  if (process.env.PASSKEY_RP_ID) return process.env.PASSKEY_RP_ID;
+  return String(req.headers.host ?? "").replace(/:\d+$/, "").toLowerCase();
+}
+
+async function handlePasskeys(req, res, rawRoom, action) {
+  if (req.method !== "POST") return json(res, 405, { error: "Use POST." });
+  // Only Flare's own pages may call these (the device cookie is SameSite=Lax as well).
+  const origin = req.headers.origin;
+  if (origin) {
+    let sameSite = false;
+    try { sameSite = new URL(origin).host === req.headers.host; } catch { /* bad origin */ }
+    if (!sameSite) return json(res, 403, { error: "Not allowed from another site." });
+  }
+  const ip = req.headers["x-forwarded-for"]?.split(",")[0].trim() || req.socket.remoteAddress;
+  const fail = passkeyFailures.get(ip);
+  if (fail && fail.until > Date.now()) return json(res, 429, { error: "Too many tries. Wait a minute and try again." });
+  const failed = (status, error) => {
+    const f = passkeyFailures.get(ip) ?? { count: 0, until: 0 };
+    f.count += 1;
+    if (f.count >= 10) { f.count = 0; f.until = Date.now() + 60_000; }
+    passkeyFailures.set(ip, f);
+    return json(res, status, { error });
+  };
+
+  const name = normalizeRoomName(rawRoom);
+  const room = name ? store.get(name) : null;
+  if (!room) return json(res, 404, { error: "This room doesn't exist." });
+  if (!room.hasPassword) return json(res, 400, { error: "This room has no password, so it doesn't need a passkey." });
+  const device = ensureDevice(req, res);
+  const rpId = rpIdOf(req);
+  const version = passwordVersion(room);
+  const roomKeys = () => db.roomPasskeys(room.name, version);
+  let body;
+  try { body = await readJson(req, 16_384); } catch (err) { return json(res, err.status ?? 400, { error: err.error ?? "Body must be JSON." }); }
+
+  // 1. Options for the browser: a fresh challenge, for adding a passkey or for unlocking.
+  if (action === "/options") {
+    if (body?.purpose === "register") {
+      if (!sessions.valid(room, device)) return json(res, 403, { error: "Open the room on this device first." });
+      const existing = roomKeys();
+      if (existing.length >= PASSKEY_LIMITS.maxPerRoom) return json(res, 400, { error: "This room has as many passkeys as it can hold." });
+      return json(res, 200, {
+        challenge: challenges.issue("register", room.name, device),
+        rp: { id: rpId, name: "Flare" },
+        // A new random user handle each time, so passkeys for different rooms never replace each other.
+        user: { id: crypto.randomBytes(16).toString("base64url"), name: `#${room.name}`, displayName: `#${room.name} on Flare` },
+        pubKeyCredParams: ALGORITHMS.map((alg) => ({ type: "public-key", alg })),
+        timeout: 120_000,
+        attestation: "none",
+        authenticatorSelection: { residentKey: "preferred", requireResidentKey: false, userVerification: "required" },
+        excludeCredentials: existing.map((p) => ({ type: "public-key", id: p.id })), // one per device is enough
+      });
+    }
+    if (body?.purpose === "unlock") {
+      const keys = roomKeys();
+      if (!keys.length) return json(res, 404, { error: "Nobody has added a passkey to this room yet." });
+      return json(res, 200, {
+        challenge: challenges.issue("unlock", room.name, device),
+        rpId,
+        allowCredentials: keys.map((p) => ({ type: "public-key", id: p.id })),
+        userVerification: "required",
+        timeout: 120_000,
+      });
+    }
+    return json(res, 400, { error: "Unknown purpose." });
+  }
+
+  const takeChallenge = (purpose) => (c) => typeof c === "string" && challenges.take(c, purpose, room.name, device);
+
+  // 2. Save a new passkey (only from a device already signed in to the room).
+  if (action === "") {
+    if (!sessions.valid(room, device)) return json(res, 403, { error: "Open the room on this device first." });
+    if (typeof body?.clientId !== "string" || body.clientId.length < 16 || body.clientId.length > 100) return json(res, 400, { error: "Missing client id." });
+    let key;
+    try { key = verifyRegistration(body.credential, { rpId, takeChallenge: takeChallenge("register") }); }
+    catch (err) { return failed(400, err instanceof SyntaxError ? "That passkey couldn't be read." : err.message); }
+    if (db.getPasskey(key.id)) return json(res, 409, { error: "This passkey is already saved." });
+    if (roomKeys().length >= PASSKEY_LIMITS.maxPerRoom) return json(res, 400, { error: "This room has as many passkeys as it can hold." });
+    db.addPasskey({ ...key, room: room.name, pwVersion: version, authorId: authorIdFor(body.clientId), createdAt: Date.now() });
+    return json(res, 201, { ok: true });
+  }
+
+  // 3. Unlock: a signed challenge from one of this room's passkeys signs this device in.
+  if (action === "/unlock") {
+    const id = body?.credential?.id;
+    const passkey = typeof id === "string" ? db.getPasskey(id) : null;
+    if (!passkey || passkey.room !== room.name || passkey.pwVersion !== version) {
+      return failed(401, "That passkey isn't for this room. Use the room password instead.");
+    }
+    let signCount;
+    try { signCount = verifyAssertion(body.credential, passkey, { rpId, takeChallenge: takeChallenge("unlock") }); }
+    catch (err) { return failed(401, err instanceof SyntaxError ? "That passkey couldn't be read." : err.message); }
+    db.usePasskey(passkey.id, signCount, Date.now());
+    sessions.remember(room, device, null);
+    passkeyFailures.delete(ip);
+    return json(res, 200, { ok: true });
+  }
+  return json(res, 404, { error: "not found" });
+}
 
 // ---------- Notification endpoint: post into a room with its token ----------
 
@@ -394,6 +516,7 @@ function recordFailure(key) {
 
 wss.on("connection", (ws, req) => {
   const ip = req.headers["x-forwarded-for"]?.split(",")[0].trim() || req.socket.remoteAddress;
+  const device = deviceOf(req); // from the HttpOnly device cookie (server/sessions.js)
   let room = null;
   let member = null;
   let tokens = 10; // message rate limit: bursts of 10, refilling 2 per second
@@ -417,15 +540,19 @@ wss.on("connection", (ws, req) => {
         if (room) throw new ChatError("invalid", "Already in a room.");
         const key = `${ip}|${String(msg.room).toLowerCase()}`;
         checkLockout(key);
+        // A device that already signed in to this password room doesn't need the password again.
+        const existing = store.get(normalizeRoomName(msg.room) ?? "");
+        const unlocked = !!existing && sessions.valid(existing, device);
         let joined;
         try {
-          joined = store.join(ws, msg);
+          joined = store.join(ws, msg, { unlocked });
         } catch (err) {
           if (err.code === "bad_password") recordFailure(key);
           throw err;
         }
         attempts.delete(key);
         ({ room, member } = joined);
+        if (room.hasPassword) sessions.remember(room, device, member.authorId); // starts or refreshes the remembered sign-in
         send(ws, {
           type: "joined",
           room: room.name,
@@ -440,6 +567,12 @@ wss.on("connection", (ws, req) => {
           agentTokenSetAt: room.ownerId === member.authorId ? room.agentToken?.createdAt ?? null : undefined,
           members: room.members(),
           channel: member.channel, // the orbit on screen (main if the one asked for is gone)
+          // Password rooms: whether this device stays signed in, and this person's passkeys here.
+          signIn: room.hasPassword ? {
+            remembered: !!device,
+            days: SESSION_IDLE_DAYS,
+            passkeys: db.roomPasskeys(room.name, passwordVersion(room)).filter((p) => p.authorId === member.authorId).length,
+          } : undefined,
           channels: room.publicChannels(),
           messages: room.channelMessages(member.channel).map(publicMessage),
         });
@@ -462,6 +595,7 @@ wss.on("connection", (ws, req) => {
         // The leave button: the only time others see "X left".
         const was = room;
         const left = store.leave(ws, was);
+        sessions.forget(was, device); // Leave room signs this device out of a password room
         room = null;
         member = null;
         send(ws, { type: "left" });
@@ -608,6 +742,17 @@ wss.on("connection", (ws, req) => {
         const background = store.setBackground(room, member, msg);
         return broadcast(room, { type: "room_updated", background, by: member.name });
       }
+      if (msg.type === "passkeys_off") {
+        // Removes the passkeys this person added to the room (the passkey itself stays in their password manager).
+        db.deleteAuthorPasskeys(room.name, member.authorId);
+        return send(ws, { type: "passkeys", mine: 0 });
+      }
+      if (msg.type === "sign_out_devices") {
+        if (room.ownerId !== member.authorId) throw new ChatError("forbidden", "Only the person who started the room can sign out saved devices.");
+        const devices = sessions.forgetOthers(room, device);
+        const passkeys = db.deleteOtherPasskeys(room.name, member.authorId);
+        return send(ws, { type: "devices_signed_out", devices, passkeys });
+      }
       if (msg.type === "create_agent_token") {
         const { token, createdAt } = store.createAgentToken(room, member);
         return send(ws, { type: "agent_token", token, createdAt }); // shown once, to this browser only
@@ -662,6 +807,9 @@ setInterval(() => {
   store.sweep({ idleMs: 30 * 60_000, ttlMs: ROOM_TTL_MS });
   for (const [k, a] of attempts) if (a.until < Date.now() && a.count === 0) attempts.delete(k);
   for (const [k, f] of notifyFailures) if (f.until < Date.now()) notifyFailures.delete(k);
+  for (const [k, f] of passkeyFailures) if (f.until < Date.now() && f.count === 0) passkeyFailures.delete(k);
+  sessions.sweep();
+  challenges.sweep();
   for (const [k, at] of pushTestAt) if (at < Date.now() - 60_000) pushTestAt.delete(k);
 }, 10 * 60_000).unref();
 setInterval(() => previews.sweep(), 6 * 3600_000).unref();

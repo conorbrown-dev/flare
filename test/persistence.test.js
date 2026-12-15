@@ -90,7 +90,7 @@ test("rooms survive a restart", async (t) => {
   server = await startServer();
   try {
     const info = await (await fetch(`http://localhost:${PORT}/api/rooms/keeper`)).json();
-    assert.deepEqual(info, { name: "keeper", exists: true, hasPassword: true });
+    assert.deepEqual(info, { name: "keeper", exists: true, hasPassword: true, unlocked: false, passkeys: false });
     assert.equal((await (await fetch(`http://localhost:${PORT}/api/rooms/gone`)).json()).exists, false, "deleted room stays deleted");
 
     assert.equal((await join("keeper", "Cat", "c".repeat(32), "wrong")).reply.code, "bad_password", "password still enforced");

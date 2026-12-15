@@ -58,6 +58,32 @@ const SCHEMA = `
     PRIMARY KEY (room, endpoint)
   );
 
+  -- Remembered sign-ins to password rooms, one per device (see server/sessions.js).
+  -- device is a SHA-256 of the device cookie; pw_version ties it to the current password.
+  CREATE TABLE IF NOT EXISTS room_sessions (
+    room       TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
+    device     TEXT NOT NULL,
+    pw_version TEXT NOT NULL,
+    author_id  TEXT,
+    created_at INTEGER NOT NULL,
+    last_used  INTEGER NOT NULL,
+    PRIMARY KEY (room, device)
+  );
+
+  -- Passkeys (Face ID, fingerprint...) that open a password room (see server/webauthn.js).
+  CREATE TABLE IF NOT EXISTS room_passkeys (
+    id         TEXT PRIMARY KEY,
+    room       TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
+    public_key TEXT NOT NULL,
+    alg        INTEGER NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    pw_version TEXT NOT NULL,
+    author_id  TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used  INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS room_passkeys_by_room ON room_passkeys (room);
+
   -- Link previews (see server/linkPreview.js): cached page details and preview images.
   CREATE TABLE IF NOT EXISTS link_previews (
     key        TEXT PRIMARY KEY,
@@ -125,6 +151,18 @@ export class Db {
                       ON CONFLICT (room, endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, author_id = excluded.author_id, created_at = excluded.created_at`),
       deletePushSub: q("DELETE FROM push_subs WHERE room = ? AND endpoint = ?"),
       savePreview: q("UPDATE messages SET preview = ? WHERE id = ?"),
+      getSession: q("SELECT * FROM room_sessions WHERE room = ? AND device = ?"),
+      saveSession: q(`INSERT INTO room_sessions (room, device, pw_version, author_id, created_at, last_used) VALUES (?, ?, ?, ?, ?, ?)
+                      ON CONFLICT (room, device) DO UPDATE SET pw_version = excluded.pw_version, author_id = excluded.author_id, last_used = excluded.last_used`),
+      deleteSession: q("DELETE FROM room_sessions WHERE room = ? AND device = ?"),
+      deleteOtherSessions: q("DELETE FROM room_sessions WHERE room = ? AND device != ?"),
+      sweepSessions: q("DELETE FROM room_sessions WHERE last_used < ?"),
+      getPasskey: q("SELECT * FROM room_passkeys WHERE id = ?"),
+      roomPasskeys: q("SELECT * FROM room_passkeys WHERE room = ? AND pw_version = ? ORDER BY created_at"),
+      insertPasskey: q("INSERT INTO room_passkeys (id, room, public_key, alg, sign_count, pw_version, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+      usePasskey: q("UPDATE room_passkeys SET sign_count = ?, last_used = ? WHERE id = ?"),
+      deleteAuthorPasskeys: q("DELETE FROM room_passkeys WHERE room = ? AND author_id = ?"),
+      deleteOtherPasskeys: q("DELETE FROM room_passkeys WHERE room = ? AND author_id != ?"),
       getLinkPreview: q("SELECT * FROM link_previews WHERE key = ?"),
       saveLinkPreview: q(`INSERT INTO link_previews (key, url, data, fetched_at) VALUES (?, ?, ?, ?)
                           ON CONFLICT (key) DO UPDATE SET url = excluded.url, data = excluded.data, fetched_at = excluded.fetched_at`),
@@ -262,6 +300,28 @@ export class Db {
     this.q.sweepLinkPreviews.run(cutoff);
     this.q.sweepLinkImages.run(cutoff);
   }
+
+  // ----- Remembered sign-ins (server/sessions.js) -----
+  getSession(room, device) {
+    const r = this.q.getSession.get(room, device);
+    return r ? { pwVersion: r.pw_version, authorId: r.author_id, createdAt: r.created_at, lastUsed: r.last_used } : null;
+  }
+  saveSession(room, device, pwVersion, authorId, at) { this.q.saveSession.run(room, device, pwVersion, authorId ?? null, at, at); }
+  deleteSession(room, device) { this.q.deleteSession.run(room, device); }
+  deleteOtherSessions(room, keepDevice) { return Number(this.q.deleteOtherSessions.run(room, keepDevice).changes); }
+  sweepSessions(cutoff) { this.q.sweepSessions.run(cutoff); }
+
+  // ----- Passkeys (server/webauthn.js) -----
+  #passkey(r) {
+    return r ? { id: r.id, room: r.room, publicKey: JSON.parse(r.public_key), alg: r.alg, signCount: r.sign_count, pwVersion: r.pw_version, authorId: r.author_id, createdAt: r.created_at, lastUsed: r.last_used } : null;
+  }
+  getPasskey(id) { return this.#passkey(this.q.getPasskey.get(id)); }
+  /** The room's passkeys that still match its current password. */
+  roomPasskeys(room, pwVersion) { return this.q.roomPasskeys.all(room, pwVersion).map((r) => this.#passkey(r)); }
+  addPasskey(p) { this.q.insertPasskey.run(p.id, p.room, JSON.stringify(p.publicKey), p.alg, p.signCount, p.pwVersion, p.authorId, p.createdAt); }
+  usePasskey(id, signCount, at) { this.q.usePasskey.run(signCount, at, id); }
+  deleteAuthorPasskeys(room, authorId) { return Number(this.q.deleteAuthorPasskeys.run(room, authorId).changes); }
+  deleteOtherPasskeys(room, keepAuthorId) { return Number(this.q.deleteOtherPasskeys.run(room, keepAuthorId).changes); }
 
   deleteMessage(room, m) {
     this.transaction(() => {

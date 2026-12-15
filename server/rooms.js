@@ -254,9 +254,10 @@ export class RoomStore {
   /**
    * Joins a room, creating it when it doesn't exist. Creating sets the password
    * (optional) and makes this browser the owner. Joining an existing room with
-   * a password requires the right password.
+   * a password requires the right password, unless `unlocked` says this device is
+   * already signed in to the room (a remembered sign-in, see server/sessions.js).
    */
-  join(conn, { room: rawRoom, name: rawName, password, clientId, channel: rawChannel }) {
+  join(conn, { room: rawRoom, name: rawName, password, clientId, channel: rawChannel }, { unlocked = false } = {}) {
     const roomName = normalizeRoomName(rawRoom);
     if (!roomName) throw new ChatError("invalid", "Room names use letters, numbers, - and _ (max 40).");
     const name = String(rawName ?? "").trim().replace(/\s+/g, " ");
@@ -272,7 +273,7 @@ export class RoomStore {
       this.db?.createRoom(room);
       this.rooms.set(roomName, room);
       created = true;
-    } else if (room.hasPassword) {
+    } else if (room.hasPassword && !unlocked) {
       if (!password) throw new ChatError("password_required", "This room needs a password.");
       if (!checkPassword(password, room.password)) throw new ChatError("bad_password", "Wrong password.");
     }

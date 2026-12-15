@@ -5,8 +5,9 @@ import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "..
 import { prepareImage } from "../lib/media";
 import {
   notificationsWanted, pushWanted, rememberRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
-  setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted, seenOrbits, saveSeenOrbits,
+  setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted, seenOrbits, saveSeenOrbits, savePassword, clientId,
 } from "../lib/storage";
+import { addPasskey, passkeyErrorMessage, passkeysSupported } from "../lib/passkeys";
 import { playMessageSound, primeSound } from "../lib/sound";
 import type { Message, Orbit } from "../lib/types";
 import { useChat, type ChatEvent } from "../lib/useChat";
@@ -59,7 +60,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   const [unread, setUnread] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
-  const [sheet, setSheet] = useState<null | "members" | "menu" | "delete-room" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
+  const [sheet, setSheet] = useState<null | "members" | "menu" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
   const [orbitDraft, setOrbitDraft] = useState("");
   // Orbits: what this tab shows and the room's list, kept in refs for the event handler below.
   const orbitsRef = useRef<Orbit[]>([]);
@@ -141,6 +142,8 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
     } else if (e.type === "leave") {
       toast(`${e.member.name} left the room`);
       notify(`#${room}`, `${e.member.name} left the room`, `room-${room}-presence`);
+    } else if (e.type === "devices_signed_out") {
+      toast(e.devices === 1 ? "Signed out 1 other device." : `Signed out ${e.devices} other devices.`);
     } else if (e.type === "background") {
       toast(e.background ? `${e.by} changed the room background` : `${e.by} switched the room back to the space background`);
     } else if (e.type === "error") {
@@ -366,6 +369,28 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
     const on = !blurMedia;
     setBlurMediaWanted(on); setBlurMedia(on);
     toast(on ? "Images and link previews are blurred until you tap Show." : "Images and link previews show right away.");
+  }
+
+  // Face ID / fingerprint unlock for this password room (a passkey on this device or in its password manager).
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  async function togglePasskey() {
+    if (!chat.signIn) return;
+    if (chat.signIn.passkeys) {
+      chat.passkeysOff();
+      toast("Face ID and fingerprint unlock is off for this room. You can also delete the passkey in your password settings.");
+      return;
+    }
+    setPasskeyBusy(true);
+    try {
+      await addPasskey(room, clientId());
+      chat.passkeyAdded();
+      setSheet(null);
+      toast("Done. If this device is ever signed out, open the room with Face ID or your fingerprint.");
+    } catch (err) {
+      toast(passkeyErrorMessage(err), "error");
+    } finally {
+      setPasskeyBusy(false);
+    }
   }
 
   function toggleSound() {
@@ -710,15 +735,29 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
             {pushOn && (
               <button className="btn text-left !py-3" onClick={testPush}>Test lock-screen notification (10 s)</button>
             )}
+            {chat.signIn && passkeysSupported() && (
+              <button className="btn text-left !py-3" onClick={togglePasskey} disabled={passkeyBusy}>
+                {chat.signIn.passkeys ? "Turn off Face ID or fingerprint" : "Open with Face ID or fingerprint"}
+                <span className="text-dim text-[12px] ml-1">{chat.signIn.passkeys ? "on" : "off"}</span>
+              </button>
+            )}
+            {chat.signIn && me?.isOwner && (
+              <button className="btn text-left !py-3" onClick={() => setSheet("sign-out-devices")}>Sign out saved devices…</button>
+            )}
             <a
               className="btn text-left !py-3 no-underline"
               href="/"
-              onClick={(e) => { e.preventDefault(); setSheet(null); chat.leave().then(() => location.assign("/")); }}
+              onClick={(e) => { e.preventDefault(); setSheet(null); savePassword(room, null); chat.leave().then(() => location.assign("/")); }}
             >Leave room</a>
             {me?.isOwner && (
               <button className="btn text-left !py-3 !text-primary !border-primary-dim" onClick={() => setSheet("delete-room")}>Delete room…</button>
             )}
           </div>
+          {chat.signIn && (
+            <p className="text-[12px] text-dim mt-3">
+              This device stays signed in to #{room} for {chat.signIn.days} days after you last open it, even when your phone locks or the app closes. Leave room signs it out.
+            </p>
+          )}
           {me?.isOwner && <p className="text-[12px] text-dim mt-3">You started this room, so you can change its background, give AI agents a token to post here, or delete it.</p>}
         </Sheet>
       )}
@@ -910,6 +949,25 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
         >
           <p className="text-sm leading-relaxed">
             Its messages will be gone for everyone, and anyone looking at it moves back to {orbitLabel(MAIN)}.
+          </p>
+        </Sheet>
+      )}
+
+      {sheet === "sign-out-devices" && (
+        <Sheet
+          title="Sign out saved devices?"
+          onClose={() => setSheet(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setSheet(null)}>Cancel</button>
+              <button className="btn primary" onClick={() => { chat.signOutDevices(); setSheet(null); }}>Sign them out</button>
+            </>
+          }
+        >
+          <p className="text-sm leading-relaxed">
+            Every other phone and computer that's signed in to <span className="text-primary">#{room}</span> will need the room password the next time it opens the room,
+            and other people's Face ID and fingerprint unlocks for this room stop working. Anyone with the room open right now stays connected for the moment.
+            This device stays signed in.
           </p>
         </Sheet>
       )}

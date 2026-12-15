@@ -19,7 +19,9 @@ export type ChatEvent =
   /** Someone started, renamed or deleted an orbit. */
   | { type: "orbit"; kind: "create" | "rename" | "delete"; id: string; name: string; old?: string; by: string; authorId: string; mine: boolean }
   /** This tab now shows another orbit (after switching, or because the one on screen was deleted). */
-  | { type: "orbit_view"; channel: string };
+  | { type: "orbit_view"; channel: string }
+  /** The owner signed out every other saved device (this many). */
+  | { type: "devices_signed_out"; devices: number };
 
 /** Screen-share set-up traffic, handed to the screen-share code (not shown in the chat). */
 export type RtcEvent =
@@ -67,6 +69,9 @@ export function useChat({ room, name, password, announce, channel: initialChanne
   // Owner only: when the room's agent token was made (null = none), and a just-made token to show once.
   const [agentTokenSetAt, setAgentTokenSetAt] = useState<number | null>(null);
   const [newAgentToken, setNewAgentToken] = useState<string | null>(null);
+  // Password rooms: this device stays signed in for `days` since it last opened the room;
+  // `passkeys` counts the Face ID / fingerprint passkeys this person added here.
+  const [signIn, setSignIn] = useState<{ days: number; passkeys: number } | null>(null);
   // Screen sharing: this tab's address in the room, who is sharing, and the network helpers to use.
   const [connId, setConnId] = useState<string | null>(null);
   const [shares, setShares] = useState<Share[]>([]);
@@ -139,6 +144,7 @@ export function useChat({ room, name, password, announce, channel: initialChanne
             setMembers(msg.members);
             setBackground(msg.background ?? null);
             setAgentTokenSetAt(msg.agentTokenSetAt ?? null);
+            setSignIn(msg.signIn ? { days: msg.signIn.days, passkeys: msg.signIn.passkeys ?? 0 } : null);
             setConnId(msg.connId ?? null);
             setShares(msg.shares ?? []);
             if (Array.isArray(msg.iceServers) && msg.iceServers.length) setIceServers(msg.iceServers);
@@ -247,6 +253,12 @@ export function useChat({ room, name, password, announce, channel: initialChanne
           case "agent_token":
             setAgentTokenSetAt(msg.createdAt ?? null);
             setNewAgentToken(msg.token ?? null);
+            break;
+          case "passkeys":
+            setSignIn((s) => (s ? { ...s, passkeys: msg.mine ?? 0 } : s));
+            break;
+          case "devices_signed_out":
+            onEventRef.current({ type: "devices_signed_out", devices: msg.devices ?? 0 });
             break;
           case "push_subscribed":
             onEventRef.current({ type: "push_subscribed" });
@@ -394,7 +406,11 @@ export function useChat({ room, name, password, announce, channel: initialChanne
   const offline = () => onEventRef.current({ type: "error", message: "You're offline. Try again when reconnected." });
 
   return {
-    status, joinError, me, members, messages, system, orbits, channel, switching, viewOrbit, background, agentTokenSetAt, newAgentToken,
+    status, joinError, me, members, messages, system, orbits, channel, switching, viewOrbit, background, agentTokenSetAt, newAgentToken, signIn,
+    /** After this device adds a passkey. */
+    passkeyAdded: () => setSignIn((s) => (s ? { ...s, passkeys: s.passkeys + 1 } : s)),
+    passkeysOff: () => raw({ type: "passkeys_off" }) || offline(),
+    signOutDevices: () => raw({ type: "sign_out_devices" }) || offline(),
     connId, shares, iceServers, rtcHandler,
     send, retryFailed, discardFailed, leave,
     edit: (id: string, text: string) => raw({ type: "edit", id, text }) || offline(),
