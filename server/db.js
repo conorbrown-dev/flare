@@ -47,7 +47,26 @@ const SCHEMA = `
     created_at INTEGER NOT NULL,
     PRIMARY KEY (room, endpoint)
   );
+
+  -- Link previews (see server/linkPreview.js): cached page details and preview images.
+  CREATE TABLE IF NOT EXISTS link_previews (
+    key        TEXT PRIMARY KEY,
+    url        TEXT NOT NULL,
+    data       TEXT,
+    fetched_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS link_images (
+    key        TEXT PRIMARY KEY,
+    url        TEXT NOT NULL,
+    type       TEXT NOT NULL,
+    width      INTEGER,
+    height     INTEGER,
+    data       BLOB NOT NULL,
+    fetched_at INTEGER NOT NULL
+  );
 `;
+
+const parsePreview = (json) => { if (!json) return null; try { return JSON.parse(json); } catch { return null; } };
 
 // Reactions are Map(emoji -> Map(authorId -> name)) in memory; stored as JSON pairs.
 const reactionsToJson = (reactions) => JSON.stringify([...reactions].map(([emoji, users]) => [emoji, [...users]]));
@@ -68,6 +87,7 @@ export class Db {
     if (!msgColumns.has("sent_lang")) this.db.exec("ALTER TABLE messages ADD COLUMN sent_lang TEXT");
     if (!msgColumns.has("translations")) this.db.exec("ALTER TABLE messages ADD COLUMN translations TEXT NOT NULL DEFAULT '{}'");
     if (!msgColumns.has("bot")) this.db.exec("ALTER TABLE messages ADD COLUMN bot INTEGER NOT NULL DEFAULT 0");
+    if (!msgColumns.has("preview")) this.db.exec("ALTER TABLE messages ADD COLUMN preview TEXT");
     const q = (sql) => this.db.prepare(sql);
     this.q = {
       getRoom: q("SELECT * FROM rooms WHERE name = ?"),
@@ -87,6 +107,18 @@ export class Db {
       savePushSub: q(`INSERT INTO push_subs (room, endpoint, p256dh, auth, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?)
                       ON CONFLICT (room, endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, author_id = excluded.author_id, created_at = excluded.created_at`),
       deletePushSub: q("DELETE FROM push_subs WHERE room = ? AND endpoint = ?"),
+      savePreview: q("UPDATE messages SET preview = ? WHERE id = ?"),
+      getLinkPreview: q("SELECT * FROM link_previews WHERE key = ?"),
+      saveLinkPreview: q(`INSERT INTO link_previews (key, url, data, fetched_at) VALUES (?, ?, ?, ?)
+                          ON CONFLICT (key) DO UPDATE SET url = excluded.url, data = excluded.data, fetched_at = excluded.fetched_at`),
+      getLinkImage: q("SELECT * FROM link_images WHERE key = ?"),
+      saveLinkImage: q(`INSERT INTO link_images (key, url, type, width, height, data, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (key) DO UPDATE SET url = excluded.url, type = excluded.type, width = excluded.width,
+                          height = excluded.height, data = excluded.data, fetched_at = excluded.fetched_at`),
+      sweepLinkPreviews: q("DELETE FROM link_previews WHERE fetched_at < ?"),
+      // An old image goes only once no saved message shows it.
+      sweepLinkImages: q(`DELETE FROM link_images WHERE fetched_at < ?
+                          AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.preview LIKE '%/api/link-image/' || link_images.key || '%')`),
     };
   }
 
@@ -123,6 +155,7 @@ export class Db {
         sentLang: m.sent_lang ?? null,
         translations: JSON.parse(m.translations ?? "{}"),
         bot: !!m.bot,
+        preview: parsePreview(m.preview),
       })),
     };
   }
@@ -167,6 +200,34 @@ export class Db {
       this.q.updateMessage.run(m.text ?? null, m.editedAt ?? null, reactionsToJson(m.reactions), JSON.stringify(m.translations ?? {}), m.id);
       this.q.touchRoom.run(room.lastActivity, room.seq, room.name);
     });
+  }
+
+  /** Saves (or clears, with null) a message's link preview. */
+  savePreview(m) {
+    this.q.savePreview.run(m.preview ? JSON.stringify(m.preview) : null, m.id);
+  }
+
+  getLinkPreview(key) {
+    const row = this.q.getLinkPreview.get(key);
+    return row ? { key: row.key, url: row.url, data: parsePreview(row.data), fetchedAt: row.fetched_at } : null;
+  }
+
+  saveLinkPreview({ key, url, data, fetchedAt }) {
+    this.q.saveLinkPreview.run(key, url, data ? JSON.stringify(data) : null, fetchedAt);
+  }
+
+  getLinkImage(key) {
+    const row = this.q.getLinkImage.get(key);
+    return row ? { key: row.key, url: row.url, type: row.type, width: row.width, height: row.height, data: Buffer.from(row.data), fetchedAt: row.fetched_at } : null;
+  }
+
+  saveLinkImage({ key, url, type, width, height, data, fetchedAt }) {
+    this.q.saveLinkImage.run(key, url, type, width ?? null, height ?? null, data, fetchedAt);
+  }
+
+  sweepLinkPreviews(cutoff) {
+    this.q.sweepLinkPreviews.run(cutoff);
+    this.q.sweepLinkImages.run(cutoff);
   }
 
   deleteMessage(room, m) {

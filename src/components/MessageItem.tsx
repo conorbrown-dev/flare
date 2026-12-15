@@ -5,6 +5,8 @@ import { isJumboEmoji } from "../lib/media";
 import { languageView } from "../lib/translation";
 import type { Me, Message } from "../lib/types";
 import { QUICK_REACTIONS } from "./EmojiPicker";
+import { LinkPreviewCard } from "./LinkPreviewCard";
+import { Blurred } from "./Blurred";
 
 const URL_RE = /(https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"])/g;
 
@@ -43,11 +45,12 @@ type Props = {
   chosenLang?: string;
   canTranslate: boolean;
   onChooseLang: (m: Message, lang: string) => void;
+  blurMedia: boolean; // the "Blur images and link previews" setting
 };
 
 export const MessageItem = memo(function MessageItem({
   message: m, me, selected, onSelect, onReact, onMoreReactions, onEdit, onDelete, onRetry, onDiscard, onViewImage,
-  myLang, chosenLang, canTranslate, onChooseLang,
+  myLang, chosenLang, canTranslate, onChooseLang, blurMedia,
 }: Props) {
   const mine = !!me && m.authorId === me.authorId;
   const color = colorFor(m.color);
@@ -112,13 +115,21 @@ export const MessageItem = memo(function MessageItem({
       )}
 
       {(m.kind === "image" || m.kind === "gif") && m.src && (
-        <img
-          src={m.src}
-          alt={m.kind === "gif" ? "GIF" : `Image from ${m.name}`}
-          loading="lazy"
-          className="mt-1.5 max-h-72 max-w-[min(100%,420px)] w-auto object-contain bg-panel border border-line cursor-zoom-in"
-          onClick={() => onViewImage(m.src!)}
-        />
+        <Blurred blur={blurMedia} label={m.kind === "gif" ? "GIF" : "image"} className="mt-1.5 w-fit max-w-[min(100%,420px)]">
+          <img
+            src={m.src}
+            alt={m.kind === "gif" ? "GIF" : `Image from ${m.name}`}
+            loading="lazy"
+            className="block max-h-72 max-w-full w-auto object-contain bg-panel border border-line cursor-zoom-in"
+            onClick={() => onViewImage(m.src!)}
+          />
+        </Blurred>
+      )}
+
+      {m.preview && !m.pending && (
+        <Blurred blur={blurMedia} label="link preview" className="mt-1.5 max-w-[min(100%,420px)]">
+          <LinkPreviewCard preview={m.preview} />
+        </Blurred>
       )}
 
       {m.failed && (

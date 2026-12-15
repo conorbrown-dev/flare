@@ -8,6 +8,7 @@ import { Db } from "./db.js";
 import { createTranslator, isLanguage } from "./translate.js";
 import { parseNotifyTokens, tokenAllows, bearerToken, readJson, buildNotification, NOTIFY_LIMITS } from "./notify.js";
 import { loadVapid, cleanSubscription, sendPush, messageNotification } from "./push.js";
+import { createLinkPreviewer, firstUrl } from "./linkPreview.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const GIPHY_API_KEY = process.env.GIPHY_API_KEY ?? "";
@@ -28,6 +29,13 @@ const vapid = loadVapid({
   publicKey: process.env.VAPID_PUBLIC_KEY,
   privateKey: process.env.VAPID_PRIVATE_KEY,
   subject: process.env.VAPID_SUBJECT || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : undefined),
+});
+// Link previews: the server fetches linked pages (see server/linkPreview.js). LINK_PREVIEWS=off turns them off.
+// LINK_PREVIEW_TEST_HOSTS is for tests only: lets previews reach a local test server.
+const previews = createLinkPreviewer({
+  db,
+  enabled: String(process.env.LINK_PREVIEWS ?? "on").toLowerCase() !== "off",
+  allowHosts: String(process.env.LINK_PREVIEW_TEST_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean),
 });
 // Tests only: push "services" on these hosts are allowed (over plain http too).
 const PUSH_TEST_HOSTS = String(process.env.PUSH_TEST_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
@@ -97,12 +105,29 @@ function serveStatic(req, res) {
   fs.createReadStream(file).pipe(res);
 }
 
+/** A link preview's image, fetched and checked by the server (never anything else). */
+function serveLinkImage(res, key) {
+  const image = previews.image(key);
+  if (!image) return json(res, 404, { error: "not found" });
+  res.writeHead(200, {
+    "content-type": image.type,
+    "content-length": image.data.length,
+    "cache-control": "public, max-age=86400",
+    "content-security-policy": "default-src 'none'; sandbox",
+    "x-content-type-options": "nosniff",
+    "cross-origin-resource-policy": "same-origin",
+  });
+  res.end(image.data);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   try {
     if (url.pathname === "/api/config") return json(res, 200, { giphy: !!GIPHY_API_KEY, translation: translator.enabled, pushKey: vapid?.publicKey ?? null });
     const notifyMatch = /^\/api\/rooms\/([^/]+)\/messages$/.exec(url.pathname);
     if (notifyMatch) return await handleNotify(req, res, decodeURIComponent(notifyMatch[1]));
+    const imageMatch = /^\/api\/link-image\/([0-9a-f]{32})$/.exec(url.pathname);
+    if (imageMatch) return serveLinkImage(res, imageMatch[1]);
     if (url.pathname.startsWith("/api/rooms/")) {
       const info = store.info(decodeURIComponent(url.pathname.slice("/api/rooms/".length)));
       return info ? json(res, 200, info) : json(res, 400, { error: "Room names use letters, numbers, - and _ (max 40)." });
@@ -175,7 +200,25 @@ async function handleNotify(req, res, rawRoom) {
   const message = store.postNotification(target, built);
   broadcast(target, { type: "message", message: publicMessage(message) });
   pushToRoom(target, message);
+  attachPreview(target, message);
   return json(res, 201, { id: message.id, seq: message.seq, room: name });
+}
+
+// ---------- Link previews ----------
+
+/**
+ * Fetches a preview for the message's first link in the background. When it's
+ * ready it's saved with the message and sent to everyone in the room as an update.
+ */
+function attachPreview(room, message) {
+  if (!previews.enabled || message.preview) return;
+  const url = firstUrl(message.text);
+  if (!url) return;
+  previews.preview(url).then((preview) => {
+    if (!preview || store.rooms.get(room.name) !== room) return;
+    const saved = store.savePreview(room, message.id, url, preview);
+    if (saved) broadcast(room, { type: "message_updated", message: publicMessage(saved) });
+  }).catch((err) => console.error("link preview:", err));
 }
 
 // ---------- Web Push: notifications for devices that aren't looking ----------
@@ -358,6 +401,7 @@ wss.on("connection", (ws, req) => {
         if (message.sentLang && translator.enabled) message.translating = new Set([message.sentLang]);
         broadcast(room, { type: "message", message: publicMessage(message) });
         pushToRoom(room, message);
+        attachPreview(room, message);
         if (message.sentLang) { message.translating?.clear(); translateMessage(room, message, message.sentLang); }
         return;
       }
@@ -402,6 +446,7 @@ wss.on("connection", (ws, req) => {
         const message = store.edit(room, member, msg);
         if (message.sentLang && translator.enabled) { message.translating = new Set([message.sentLang]); }
         broadcast(room, { type: "message_updated", message: publicMessage(message) });
+        attachPreview(room, message);
         if (message.sentLang) { message.translating?.clear(); translateMessage(room, message, message.sentLang); }
         return;
       }
@@ -481,6 +526,7 @@ setInterval(() => {
   for (const [k, f] of notifyFailures) if (f.until < Date.now()) notifyFailures.delete(k);
   for (const [k, at] of pushTestAt) if (at < Date.now() - 60_000) pushTestAt.delete(k);
 }, 10 * 60_000).unref();
+setInterval(() => previews.sweep(), 6 * 3600_000).unref();
 
 // Close the database cleanly when Railway stops the old container during a deploy.
 for (const signal of ["SIGTERM", "SIGINT"]) {
@@ -493,7 +539,7 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
 }
 
 server.listen(PORT, () => {
-  console.log(`Flare server on http://localhost:${PORT}${GIPHY_API_KEY ? "" : " (GIF search off: set GIPHY_API_KEY)"}${translator.enabled ? ` (translation: ${translator.provider})` : " (translation off: set ANTHROPIC_API_KEY or DEEPL_API_KEY)"}${vapid ? " (web push on)" : " (web push off: set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)"}`);
+  console.log(`Flare server on http://localhost:${PORT}${GIPHY_API_KEY ? "" : " (GIF search off: set GIPHY_API_KEY)"}${translator.enabled ? ` (translation: ${translator.provider})` : " (translation off: set ANTHROPIC_API_KEY or DEEPL_API_KEY)"}${vapid ? " (web push on)" : " (web push off: set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)"}${previews.enabled ? " (link previews on)" : " (link previews off)"}`);
 });
 
 export { server, store };

@@ -1,5 +1,16 @@
 export type Member = { authorId: string; name: string; color: number };
 
+/** A link's preview, made by the server. `image` is a same-site address (/api/link-image/...). */
+export type LinkPreview = {
+  url: string;
+  title?: string;
+  description?: string;
+  siteName?: string;
+  image?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+};
+
 export type Reaction = { emoji: string; users: { authorId: string; name: string }[] };
 
 export type Message = {
@@ -21,6 +32,7 @@ export type Message = {
   translating?: string[]; // languages the server is translating into right now
   translationFailed?: boolean; // the author's chosen translation couldn't be made
   bot?: boolean; // posted through the notification endpoint (a script or assistant), not by a person
+  preview?: LinkPreview; // card for the first link in the text, fetched by the server
   pending?: boolean; // sent by us, not yet confirmed by the server
   failed?: string; // why the server refused it
 };

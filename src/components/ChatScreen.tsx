@@ -5,7 +5,7 @@ import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "..
 import { prepareImage } from "../lib/media";
 import {
   notificationsWanted, pushWanted, rememberRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
-  setSoundWanted, soundWanted, uid,
+  setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted,
 } from "../lib/storage";
 import { playMessageSound, primeSound } from "../lib/sound";
 import type { Message } from "../lib/types";
@@ -65,6 +65,8 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
   // not looking at this chat. With lock-screen notifications on, those carry the phone's own
   // sound instead, so Flare stays quiet to avoid two sounds for one message.
   const [soundOn, setSoundOn] = useState(soundWanted);
+  // Blur images, GIFs and link previews until tapped (a setting on this device, off by default).
+  const [blurMedia, setBlurMedia] = useState(blurMediaWanted);
   const soundOnRef = useRef(soundOn);
   soundOnRef.current = soundOn;
   useEffect(() => { primeSound(); }, []);
@@ -258,13 +260,14 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
             chosenLang={chosen[m.id]}
             canTranslate={canTranslate}
             onChooseLang={chooseLang}
+            blurMedia={blurMedia}
           />
         </Fragment>,
       );
     }
     while (li < lines.length) { out.push(sys(lines[li].text, lines[li].id)); li++; }
     return out;
-  }, [messages, system, me, selected, myLang, chosen, canTranslate]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [messages, system, me, selected, myLang, chosen, canTranslate, blurMedia]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- Paste/drop an image anywhere on the page ----
   const composer = useRef<ComposerHandle | null>(null);
@@ -277,6 +280,12 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
     window.addEventListener("paste", paste);
     return () => window.removeEventListener("paste", paste);
   }, []);
+
+  function toggleBlurMedia() {
+    const on = !blurMedia;
+    setBlurMediaWanted(on); setBlurMedia(on);
+    toast(on ? "Images and link previews are blurred until you tap Show." : "Images and link previews show right away.");
+  }
 
   function toggleSound() {
     const on = !soundOn;
@@ -538,6 +547,9 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
             )}
             <button className="btn text-left !py-3" onClick={toggleSound} aria-pressed={soundOn}>
               Message sound <span className="text-dim text-[12px] ml-1">{soundOn ? "on" : "off"}</span>
+            </button>
+            <button className="btn text-left !py-3" onClick={toggleBlurMedia} aria-pressed={blurMedia}>
+              Blur images and link previews <span className="text-dim text-[12px] ml-1">{blurMedia ? "on" : "off"}</span>
             </button>
             {notifyOn && (
               <button className="btn text-left !py-3" onClick={testNotification}>Send a test notification</button>

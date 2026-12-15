@@ -3,6 +3,7 @@
 import { PUSH_LIMITS } from "./push.js";
 import crypto from "node:crypto";
 import { isLanguage } from "./translate.js";
+import { firstUrl } from "./linkPreview.js";
 
 export const LIMITS = {
   roomName: /^[a-z0-9][a-z0-9_-]{0,39}$/, // 1-40 chars, URL-safe
@@ -167,6 +168,7 @@ export function publicMessage(msg) {
     translating: msg.translating?.size ? [...msg.translating] : undefined, // languages being translated right now
     translationFailed: msg.translationFailed || undefined,
     bot: msg.bot || undefined, // posted through the notification endpoint, not by a person
+    preview: msg.preview ?? undefined, // link preview card (title, description, image) for the first link
     reactions: [...msg.reactions].map(([emoji, users]) => ({
       emoji,
       users: [...users].map(([authorId, name]) => ({ authorId, name })),
@@ -329,6 +331,23 @@ export class RoomStore {
     msg.translationFailed = false;
     room.lastActivity = Date.now();
     this.db?.updateMessage(room, msg);
+    // The link changed or went away: its old preview no longer fits.
+    if (msg.preview && firstUrl(msg.text) !== msg.preview.url) {
+      msg.preview = null;
+      this.db?.savePreview(msg);
+    }
+    return msg;
+  }
+
+  /**
+   * Attaches a fetched link preview, if the message still exists and its first
+   * link is still `url` (it may have been edited or deleted while the page loaded).
+   */
+  savePreview(room, id, url, preview) {
+    const msg = room.messages.find((m) => m.id === id);
+    if (!msg || !preview || firstUrl(msg.text) !== url) return null;
+    msg.preview = preview;
+    this.db?.savePreview(msg);
     return msg;
   }
 

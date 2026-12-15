@@ -76,3 +76,7 @@ export const takeJoinPress = (room: string) => {
 // The new-message sound is on unless someone turns it off.
 export const soundWanted = () => get(local, "chat.sound") !== "0";
 export const setSoundWanted = (on: boolean) => set(local, "chat.sound", on ? "1" : "0");
+
+// Blur images, GIFs and link previews until tapped. Off unless someone turns it on.
+export const blurMediaWanted = () => get(local, "chat.blurMedia") === "1";
+export const setBlurMediaWanted = (on: boolean) => set(local, "chat.blurMedia", on ? "1" : "0");
