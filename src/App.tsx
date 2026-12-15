@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Backdrop } from "./components/Backdrop";
 import { ChatScreen } from "./components/ChatScreen";
-import { savedName, savedPassword, saveName, savePassword } from "./lib/storage";
+import { lastVisited, type RecentRoom } from "./lib/recentRooms";
+import { forgetRooms, markJoinPress, recentRooms, savedName, savedPassword, saveName, savePassword, takeJoinPress } from "./lib/storage";
 
 const ROOM_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const slug = (s: string) => s.trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9_-]/g, "").replace(/^[-_]+/, "").slice(0, 40);
@@ -57,7 +58,71 @@ function Landing({ error }: { error?: string }) {
         </label>
         <button className="btn primary !py-2.5" disabled={!ROOM_RE.test(slug(name))}>Go to room</button>
       </form>
+      <RecentRooms />
     </Frame>
+  );
+}
+
+type RoomStatus = "open" | "locked" | "unknown";
+
+/** Rooms this device has been in, newest first, each with a Join button. */
+function RecentRooms() {
+  const [rooms, setRooms] = useState<RecentRoom[]>(recentRooms);
+  const [status, setStatus] = useState<Record<string, RoomStatus>>({});
+
+  useEffect(() => {
+    let live = true;
+    // Ask the server about each room: show which need a password, and drop rooms that
+    // were deleted (or expired), since their Join button would only start a new, empty room.
+    Promise.all(rooms.map(async ({ room }) => {
+      try {
+        const r = await fetch(`/api/rooms/${encodeURIComponent(room)}`);
+        if (!r.ok) return [room, "unknown"] as const;
+        const info: RoomInfo = await r.json();
+        return [room, !info.exists ? "gone" : info.hasPassword ? "locked" : "open"] as const;
+      } catch {
+        return [room, "unknown"] as const;
+      }
+    })).then((results) => {
+      if (!live) return;
+      const gone = results.filter(([, st]) => st === "gone").map(([room]) => room);
+      if (gone.length) {
+        forgetRooms(gone);
+        setRooms((list) => list.filter((r) => !gone.includes(r.room)));
+      }
+      setStatus(Object.fromEntries(results.filter(([, st]) => st !== "gone")) as Record<string, RoomStatus>);
+    });
+    return () => { live = false; };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (!rooms.length) return null;
+  const now = Date.now();
+  const join = (room: string) => { markJoinPress(room); location.assign(`/${room}`); };
+  const remove = (room: string) => { forgetRooms([room]); setRooms((list) => list.filter((r) => r.room !== room)); };
+
+  return (
+    <section aria-labelledby="recent-rooms" className="flex flex-col gap-2 border-t border-line pt-4">
+      <h3 id="recent-rooms" className="text-[12px] tracking-[0.12em] uppercase text-dim m-0 font-normal">Your recent rooms</h3>
+      <ul className="flex flex-col gap-1.5 m-0 p-0 list-none">
+        {rooms.map(({ room, at }) => (
+          <li key={room} className="flex items-center gap-2">
+            <div className="flex-1 min-w-0">
+              <div className="truncate">#{room}</div>
+              <div className="text-[12px] text-dim truncate">
+                {lastVisited(at, now)}{status[room] === "locked" ? " · password" : ""}
+              </div>
+            </div>
+            <button className="btn primary !py-1.5 !px-3" onClick={() => join(room)} aria-label={`Join #${room}`}>Join</button>
+            <button
+              className="btn !py-1.5 !px-2.5 text-dim"
+              onClick={() => remove(room)}
+              aria-label={`Remove #${room} from your recent rooms`}
+              title="Remove from this list"
+            >×</button>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -145,8 +210,10 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
       const info: RoomInfo = await r.json();
       const name = savedName();
       const pw = savedPassword(room);
+      // Came here by a recent room's Join button: that counts as pressing "Join room".
+      const pressed = takeJoinPress(room);
       // Open rooms let you straight in if we already know your name.
-      if (!error && info.exists && name && (!info.hasPassword || pw)) return setPhase({ at: "chat", name, password: pw, announce: false });
+      if (!error && info.exists && name && (!info.hasPassword || pw)) return setPhase({ at: "chat", name, password: pw, announce: pressed });
       setPhase({ at: "form", info, error });
     } catch {
       setPhase({ at: "unreachable" });
@@ -197,7 +264,7 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
             if (code === "bad_password" || code === "password_required") savePassword(room, null);
             check(message); // re-check: the room may have been created by someone else meanwhile
           }}
-          onDeleted={(by, byMe) => { savePassword(room, null); setPhase({ at: "deleted", by, byMe }); }}
+          onDeleted={(by, byMe) => { savePassword(room, null); forgetRooms([room]); setPhase({ at: "deleted", by, byMe }); }}
           onBackground={onBackground}
         />
       );

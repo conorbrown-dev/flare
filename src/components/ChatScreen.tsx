@@ -4,8 +4,10 @@ import { existingPushSubscription, notificationPermission, notify, notifyNow, pu
 import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "../lib/languages";
 import { prepareImage } from "../lib/media";
 import {
-  notificationsWanted, pushWanted, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted, uid,
+  notificationsWanted, pushWanted, rememberRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
+  setSoundWanted, soundWanted, uid,
 } from "../lib/storage";
+import { playMessageSound, primeSound } from "../lib/sound";
 import type { Message } from "../lib/types";
 import { useChat, type ChatEvent } from "../lib/useChat";
 import { Composer, type ComposerHandle } from "./Composer";
@@ -59,6 +61,13 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
   const [pushOn, setPushOn] = useState(() => notifyOn && pushWanted(room));
   const pushOnRef = useRef(pushOn);
   pushOnRef.current = pushOn;
+  // The new-message sound, on unless turned off. It plays when a message arrives while you're
+  // not looking at this chat. With lock-screen notifications on, those carry the phone's own
+  // sound instead, so Flare stays quiet to avoid two sounds for one message.
+  const [soundOn, setSoundOn] = useState(soundWanted);
+  const soundOnRef = useRef(soundOn);
+  soundOnRef.current = soundOn;
+  useEffect(() => { primeSound(); }, []);
   const [pushOfferDismissed, setPushOfferDismissed] = useState(() => {
     try { return !!localStorage.getItem(`chat.pushOffered.${room}`); } catch { return false; }
   });
@@ -90,7 +99,10 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
     if (e.type === "message") {
       if (away) setUnread((n) => n + 1);
       // With lock-screen notifications on, the server's push shows this one (once).
-      if (!pushOnRef.current) notify(`${e.message.name} · #${room}`, preview(e.message), `room-${room}`);
+      if (!pushOnRef.current) {
+        const chimed = away && soundOnRef.current && playMessageSound();
+        notify(`${e.message.name} · #${room}`, preview(e.message), `room-${room}`, chimed);
+      }
     } else if (e.type === "leave") {
       toast(`${e.member.name} left the room`);
       notify(`#${room}`, `${e.member.name} left the room`, `room-${room}-presence`);
@@ -161,6 +173,9 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
       setBgBusy(false);
     }
   }
+
+  // Joined: put the room at the top of this device's recent rooms on the opening screen.
+  useEffect(() => { if (status === "open") rememberRoom(room); }, [status, room]);
 
   useEffect(() => {
     if (status === "join_error" && chat.joinError) onJoinError(chat.joinError.code, chat.joinError.message);
@@ -262,6 +277,17 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
     window.addEventListener("paste", paste);
     return () => window.removeEventListener("paste", paste);
   }, []);
+
+  function toggleSound() {
+    const on = !soundOn;
+    setSoundWanted(on); setSoundOn(on);
+    if (!on) return toast("Message sound off");
+    // The tap that turned it on lets the page play sound, so play it once to show what it's like.
+    playMessageSound();
+    toast(pushOn
+      ? "Message sound on. With lock-screen notifications on, your phone's notification sound plays instead."
+      : "Message sound on. It plays for new messages while you're not looking at this chat.");
+  }
 
   async function toggleNotifications() {
     const permission = notificationPermission();
@@ -510,6 +536,9 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
                 {pushOn ? "Turn lock-screen notifications off" : "Turn lock-screen notifications on"}
               </button>
             )}
+            <button className="btn text-left !py-3" onClick={toggleSound} aria-pressed={soundOn}>
+              Message sound <span className="text-dim text-[12px] ml-1">{soundOn ? "on" : "off"}</span>
+            </button>
             {notifyOn && (
               <button className="btn text-left !py-3" onClick={testNotification}>Send a test notification</button>
             )}

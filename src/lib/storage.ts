@@ -1,4 +1,5 @@
 // Small wrappers so private browsing or blocked storage never breaks the app.
+import { addRecentRoom, parseRecentRooms, removeRecentRooms, type RecentRoom } from "./recentRooms";
 
 function get(store: Storage | undefined, key: string) {
   try { return store?.getItem(key) ?? null; } catch { return null; }
@@ -55,3 +56,23 @@ export const savedPrimaryLanguage = () => get(local, "chat.lang");
 export const savePrimaryLanguage = (code: string) => set(local, "chat.lang", code);
 export const savedTranslateTo = () => get(local, "chat.translateTo") || null;
 export const saveTranslateTo = (code: string | null) => set(local, "chat.translateTo", code);
+
+// Rooms this device has been in, for the opening screen's list.
+export const recentRooms = (): RecentRoom[] => parseRecentRooms(get(local, "chat.recentRooms"));
+export const rememberRoom = (room: string) =>
+  set(local, "chat.recentRooms", JSON.stringify(addRecentRoom(recentRooms(), room, Date.now())));
+export const forgetRooms = (rooms: string[]) =>
+  set(local, "chat.recentRooms", JSON.stringify(removeRecentRooms(recentRooms(), rooms)));
+
+// A recent room's Join button counts as pressing "Join room": the room shows "X joined".
+// The press is noted for the page load that opens the room, then used up.
+export const markJoinPress = (room: string) => set(session, `chat.joinPress.${room}`, "1");
+export const takeJoinPress = (room: string) => {
+  const pressed = get(session, `chat.joinPress.${room}`) === "1";
+  set(session, `chat.joinPress.${room}`, null);
+  return pressed;
+};
+
+// The new-message sound is on unless someone turns it off.
+export const soundWanted = () => get(local, "chat.sound") !== "0";
+export const setSoundWanted = (on: boolean) => set(local, "chat.sound", on ? "1" : "0");

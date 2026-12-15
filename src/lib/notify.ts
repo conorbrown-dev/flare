@@ -68,11 +68,14 @@ export async function requestNotifications(): Promise<boolean> {
   return (await Notification.requestPermission()) === "granted";
 }
 
-/** Shows a system notification, but only when this tab isn't the one being looked at. */
-export async function notify(title: string, body: string, tag?: string) {
+/**
+ * Shows a system notification, but only when this tab isn't the one being looked at.
+ * silent: Flare already played its own message sound, so the system's sound would double it.
+ */
+export async function notify(title: string, body: string, tag?: string, silent = false) {
   if (!notificationsWanted() || notificationPermission() !== "granted") return;
   if (document.visibilityState === "visible" && document.hasFocus()) return;
-  await show(title, body, tag);
+  await show(title, body, tag, silent);
 }
 
 /** Shows a notification right away (used by "Send a test notification"). Returns false if the browser refused. */
@@ -81,12 +84,13 @@ export async function notifyNow(title: string, body: string) {
   return show(title, body, `test-${Date.now()}`);
 }
 
-async function show(title: string, body: string, tag?: string): Promise<boolean> {
+async function show(title: string, body: string, tag?: string, silent = false): Promise<boolean> {
   // One notification per room (the tag) that updates in place, but re-alerts for each
   // new message. Without renotify, Chrome silently swaps the text and nobody notices.
   const options: NotificationOptions & { renotify?: boolean } = {
     body, tag, renotify: !!tag, icon: "/icon.svg", badge: "/icon.svg", data: { url: location.href },
   };
+  if (silent) options.silent = true;
   try {
     const reg = await navigator.serviceWorker?.getRegistration();
     if (reg) { await reg.showNotification(title, options); return true; }

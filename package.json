@@ -8,7 +8,7 @@
     "dev": "concurrently -k -n server,client -c yellow,cyan \"node --watch --disable-warning=ExperimentalWarning server/index.js\" \"vite\"",
     "build": "vite build",
     "start": "node --disable-warning=ExperimentalWarning server/index.js",
-    "test": "node --test",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test",
     "vapid-keys": "node scripts/vapid-keys.js"
   },
   "engines": {
