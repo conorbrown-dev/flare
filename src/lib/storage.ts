@@ -90,6 +90,10 @@ export function seenOrbits(room: string): Record<string, number> {
 }
 export const saveSeenOrbits = (room: string, seen: Record<string, number>) => set(local, `chat.seen.${room}`, JSON.stringify(seen));
 
-// The app's theme color (the accent that's orange by default). Per device, for every room.
-export const savedTheme = () => get(local, "chat.theme");
-export const saveTheme = (hex: string | null) => set(local, "chat.theme", hex);
+// The app's theme color (the accent that's orange by default), per room on this device.
+// Each room keeps its own, so two tabs open on different rooms don't change each other.
+export const themeKey = (room: string) => `chat.theme.${room}`;
+export const savedTheme = (room: string) => (room ? get(local, themeKey(room)) : null);
+export const saveTheme = (room: string, hex: string | null) => { if (room) set(local, themeKey(room), hex); };
+// The first version kept one theme for every room; it's dropped so each room starts orange.
+export const forgetOldTheme = () => set(local, "chat.theme", null);

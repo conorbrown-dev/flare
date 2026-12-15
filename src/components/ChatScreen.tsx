@@ -7,7 +7,7 @@ import { prepareImage } from "../lib/media";
 import {
   notificationsWanted, pushWanted, rememberRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
   setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted, seenOrbits, saveSeenOrbits, savePassword, clientId,
-  savedTheme, saveTheme,
+  savedTheme, saveTheme, themeKey,
 } from "../lib/storage";
 import { addPasskey, passkeyErrorMessage, passkeysSupported } from "../lib/passkeys";
 import { playMessageSound, primeSound } from "../lib/sound";
@@ -63,19 +63,19 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
   const [sheet, setSheet] = useState<null | "members" | "menu" | "color" | "theme" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
-  // The app's theme color on this device (null = Flare orange). Separate from the name color above.
-  const [themeColor, setThemeColor] = useState<string | null>(() => normalizeHex(savedTheme()));
+  // This room's theme color on this device (null = Flare orange). Separate from the name color above.
+  const [themeColor, setThemeColor] = useState<string | null>(() => normalizeHex(savedTheme(room)));
   const pickTheme = (hex: string | null) => {
     const picked = hex === DEFAULT_THEME ? null : normalizeHex(hex);
     setThemeColor(picked);
-    saveTheme(picked);
+    saveTheme(room, picked);
     applyTheme(picked);
   };
   useEffect(() => {
-    const sync = (e: StorageEvent) => { if (e.key === "chat.theme") setThemeColor(normalizeHex(e.newValue)); };
+    const sync = (e: StorageEvent) => { if (e.key === themeKey(room)) setThemeColor(normalizeHex(e.newValue)); };
     window.addEventListener("storage", sync);
     return () => window.removeEventListener("storage", sync);
-  }, []);
+  }, [room]);
   const [orbitDraft, setOrbitDraft] = useState("");
   // Orbits: what this tab shows and the room's list, kept in refs for the event handler below.
   const orbitsRef = useRef<Orbit[]>([]);
@@ -822,8 +822,8 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
         return (
           <Sheet title="App theme color" onClose={() => setSheet(null)}>
             <p className="text-[13px] text-dim mb-3">
-              Changes the color of buttons, links and highlights everywhere in Flare on this device. Only you see it.
-              Your name color in the room stays the same.
+              Changes the color of buttons, links and highlights in #{room} on this device. Other rooms keep their own color.
+              Only you see it, and your name color stays the same.
             </p>
             <div className="grid grid-cols-4 gap-2">
               {THEME_PRESETS.map((p) => {

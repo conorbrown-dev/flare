@@ -1,7 +1,7 @@
 // The app theme color picker (src/lib/theme.ts, loaded with Node's type stripping).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyTheme, contrast, DEFAULT_THEME, normalizeHex, THEME_PRESETS, themeFor, themeName } from "../src/lib/theme.ts";
+import { applyTheme, contrast, DEFAULT_THEME, normalizeHex, roomFromPath, THEME_PRESETS, themeFor, themeName } from "../src/lib/theme.ts";
 
 const BG = "#121315";
 
@@ -63,4 +63,12 @@ test("applying the theme sets the page's colors, including the scrollbar arrows"
   assert.ok(set["--primary-hover"] && set["--primary-dim"] && set["--focus"] && set["--on-primary"]);
   assert.match(set["--arrow-up"], /^url\("data:image\/svg\+xml,/);
   assert.ok(decodeURIComponent(set["--arrow-down"]).includes("stroke='#2f86eb'"));
+});
+
+test("each room's address names the room whose theme color to use", () => {
+  assert.equal(roomFromPath("/games"), "games");
+  assert.equal(roomFromPath("/Games/raid-night/"), "games");
+  assert.equal(roomFromPath("/"), "");
+  assert.equal(roomFromPath(""), "");
+  assert.equal(roomFromPath("/%E0%A4%A"), "%e0%a4%a"); // a broken address doesn't throw
 });

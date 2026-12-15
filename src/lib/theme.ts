@@ -1,7 +1,14 @@
 // The app's theme color: the accent on buttons, links, borders, highlights and
 // the scrollbar (orange unless someone picks another). Each person picks their
-// own on their device; it isn't shared with the room. This is separate from a
-// member's name color (colors.ts), which everyone in the room sees.
+// own on their device, for one room at a time; it isn't shared with the room.
+// This is separate from a member's name color (colors.ts), which everyone in the room sees.
+
+/** The room in an address like /games or /games/orbit, or "" on the opening screen. */
+export function roomFromPath(pathname: string): string {
+  let path = pathname;
+  try { path = decodeURIComponent(pathname); } catch { /* keep as is */ }
+  return (path.replace(/^\/+|\/+$/g, "").split("/")[0] ?? "").toLowerCase();
+}
 
 export const DEFAULT_THEME = "#f57c1f";
 
