@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { clientId, uid } from "./storage";
-import type { Me, Member, Message, Outgoing, SystemLine } from "./types";
+import type { Me, Member, Message, Outgoing, Share, SystemLine } from "./types";
+import { DEFAULT_ICE, type RtcData } from "./screenShare";
 
 export type ChatStatus = "connecting" | "open" | "reconnecting" | "join_error" | "deleted";
 
@@ -11,7 +12,13 @@ export type ChatEvent =
   | { type: "deleted"; by: string }
   | { type: "background"; by: string; background: string | null }
   | { type: "push_subscribed" }
-  | { type: "push_test_result"; result: "sent" | "gone" | "failed" };
+  | { type: "push_test_result"; result: "sent" | "gone" | "failed" }
+  | { type: "share"; kind: "start" | "stop" | "drop" | "resume"; name: string; authorId: string; connId: string };
+
+/** Screen-share set-up traffic, handed to the screen-share code (not shown in the chat). */
+export type RtcEvent =
+  | { type: "rtc"; from: string; data: RtcData }
+  | { type: "peer_left"; connId: string };
 
 type Options = {
   room: string;
@@ -44,6 +51,12 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
   // Owner only: when the room's agent token was made (null = none), and a just-made token to show once.
   const [agentTokenSetAt, setAgentTokenSetAt] = useState<number | null>(null);
   const [newAgentToken, setNewAgentToken] = useState<string | null>(null);
+  // Screen sharing: this tab's address in the room, who is sharing, and the network helpers to use.
+  const [connId, setConnId] = useState<string | null>(null);
+  const [shares, setShares] = useState<Share[]>([]);
+  const [iceServers, setIceServers] = useState<RTCIceServer[]>(DEFAULT_ICE);
+  const sharing = useRef(false); // this tab is sharing; re-announced after a reconnect
+  const rtcHandler = useRef<((e: RtcEvent) => void) | null>(null);
 
   const ws = useRef<WebSocket | null>(null);
   const meRef = useRef<Me | null>(null);
@@ -106,6 +119,9 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
             setMembers(msg.members);
             setBackground(msg.background ?? null);
             setAgentTokenSetAt(msg.agentTokenSetAt ?? null);
+            setConnId(msg.connId ?? null);
+            setShares(msg.shares ?? []);
+            if (Array.isArray(msg.iceServers) && msg.iceServers.length) setIceServers(msg.iceServers);
             setJoinError(null);
             setStatus("open");
             const server: Message[] = msg.messages;
@@ -116,6 +132,8 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
             setMessages(ordered([...server, ...outbox.current.values()]));
             if (pendingUnsub.current) { sock.send(JSON.stringify({ type: "push_unsubscribe", endpoint: pendingUnsub.current })); pendingUnsub.current = null; }
             if (pushSub.current) sock.send(JSON.stringify({ type: "push_subscribe", subscription: pushSub.current, looking: looking() }));
+            // Still sharing after a dropped connection: tell the room again (quietly).
+            if (sharing.current) sock.send(JSON.stringify({ type: "share_start", resume: true }));
             for (const m of outbox.current.values()) {
               if (!m.failed) sock.send(JSON.stringify({ type: "send", tempId: m.tempId, kind: m.kind, text: m.text, src: m.src, lang: m.lang, translateTo: m.sentLang }));
             }
@@ -152,6 +170,20 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
             setBackground(msg.background ?? null);
             onEventRef.current({ type: "background", by: msg.by, background: msg.background ?? null });
             break;
+          case "shares": {
+            setShares(msg.shares ?? []);
+            const ev = msg.event;
+            if (ev?.kind === "start") addSystem(`${ev.name} started sharing their screen`);
+            else if (ev?.kind === "stop") addSystem(`${ev.name} stopped sharing their screen`);
+            if (ev) onEventRef.current({ type: "share", kind: ev.kind, name: ev.name, authorId: ev.authorId, connId: ev.connId });
+            break;
+          }
+          case "rtc":
+            rtcHandler.current?.({ type: "rtc", from: msg.from, data: msg.data });
+            break;
+          case "peer_left":
+            rtcHandler.current?.({ type: "peer_left", connId: msg.connId });
+            break;
           case "agent_token":
             setAgentTokenSetAt(msg.createdAt ?? null);
             setNewAgentToken(msg.token ?? null);
@@ -169,6 +201,8 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
             break;
           case "error": {
             if (msg.request === "push_subscribe") pushSub.current = null;
+            if (msg.request === "rtc") break; // a lost set-up message; the screen-share code times out and offers a retry
+            if (msg.request === "share_start") sharing.current = false;
             if (msg.request === "join") {
               const transient = msg.code === "server_error";
               if (!transient) {
@@ -285,6 +319,7 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
 
   return {
     status, joinError, me, members, messages, system, background, agentTokenSetAt, newAgentToken,
+    connId, shares, iceServers, rtcHandler,
     send, retryFailed, discardFailed, leave,
     edit: (id: string, text: string) => raw({ type: "edit", id, text }) || offline(),
     remove: (id: string) => raw({ type: "delete", id }) || offline(),
@@ -307,5 +342,9 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
       if (endpoint && !raw({ type: "push_unsubscribe", endpoint })) pendingUnsub.current = endpoint;
     },
     testPush: (delayMs: number) => raw({ type: "push_test", delayMs }) || offline(),
+    /** Tells the room this tab is sharing its screen (again after every reconnect). */
+    startShare: () => { sharing.current = true; raw({ type: "share_start" }); },
+    stopShare: () => { sharing.current = false; raw({ type: "share_stop" }); },
+    sendRtc: (to: string, data: RtcData) => raw({ type: "rtc", to, data }),
   };
 }

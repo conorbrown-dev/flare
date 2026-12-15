@@ -9,6 +9,7 @@ import { createTranslator, isLanguage } from "./translate.js";
 import { parseNotifyTokens, tokenAllows, bearerToken, readJson, buildNotification, NOTIFY_LIMITS } from "./notify.js";
 import { loadVapid, cleanSubscription, sendPush, messageNotification } from "./push.js";
 import { createLinkPreviewer, firstUrl } from "./linkPreview.js";
+import { newConnId, publicShare, cleanRtc, rtcAllowed, rtcBucket, createIceProvider, SHARE_LIMITS } from "./screenShare.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const GIPHY_API_KEY = process.env.GIPHY_API_KEY ?? "";
@@ -37,6 +38,9 @@ const previews = createLinkPreviewer({
   enabled: String(process.env.LINK_PREVIEWS ?? "on").toLowerCase() !== "off",
   allowHosts: String(process.env.LINK_PREVIEW_TEST_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean),
 });
+// Screen sharing: STUN by default; a Cloudflare TURN key adds a relay for strict networks.
+const ice = createIceProvider({ turnKeyId: process.env.TURN_KEY_ID, turnToken: process.env.TURN_KEY_API_TOKEN });
+ice.refresh();
 // Tests only: push "services" on these hosts are allowed (over plain http too).
 const PUSH_TEST_HOSTS = String(process.env.PUSH_TEST_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
 
@@ -311,6 +315,29 @@ function translateMessage(room, message, to, requester = null) {
 
 const pushTestAt = new Map(); // endpoint -> last test push time
 
+// ---------- Screen sharing: who is sharing, and set-up messages between browsers ----------
+
+const connIds = new WeakMap(); // ws -> connId (a new one for every connection)
+
+function sharesMessage(room, event) {
+  return { type: "shares", shares: [...room.shares.values()].map(publicShare), event };
+}
+
+/**
+ * A connection is gone from the room (closed, left or kicked by a deleted room). If it was
+ * sharing, everyone learns the share ended; sharers learn a viewer may be gone.
+ */
+function connectionGone(room, connId, { quiet }) {
+  const share = room.shares.get(connId);
+  if (share) {
+    room.shares.delete(connId);
+    broadcast(room, sharesMessage(room, { kind: quiet ? "drop" : "stop", connId, name: share.name, authorId: share.authorId }));
+  }
+  for (const other of room.connections.keys()) {
+    if (room.shares.has(connIds.get(other))) send(other, { type: "peer_left", connId });
+  }
+}
+
 // Wrong-password attempts per IP+room: 5 tries, then a 60 second lockout.
 const attempts = new Map();
 function checkLockout(key) {
@@ -332,6 +359,9 @@ wss.on("connection", (ws, req) => {
   let translateTokens = 20; // on-demand translations: bursts of 20, refilling 1 per 2 seconds
   const refill = setInterval(() => { tokens = Math.min(10, tokens + 1); }, 500);
   const refillTranslate = setInterval(() => { translateTokens = Math.min(20, translateTokens + 1); }, 2000);
+  const connId = newConnId();
+  connIds.set(ws, connId);
+  const rtcAllowance = rtcBucket();
   ws.isAlive = true;
   ws.on("pong", () => { ws.isAlive = true; });
 
@@ -362,6 +392,9 @@ wss.on("connection", (ws, req) => {
           hasPassword: room.hasPassword,
           background: room.background,
           you: { ...member, isOwner: room.ownerId === member.authorId },
+          connId, // this connection's address for screen-share set-up messages
+          shares: [...room.shares.values()].map(publicShare),
+          iceServers: ice.current(),
           // Only the owner learns whether an agent token is set (never the token itself).
           agentTokenSetAt: room.ownerId === member.authorId ? room.agentToken?.createdAt ?? null : undefined,
           members: room.members(),
@@ -389,8 +422,41 @@ wss.on("connection", (ws, req) => {
         room = null;
         member = null;
         send(ws, { type: "left" });
+        connectionGone(was, connId, { quiet: true });
         if (left) broadcast(was, { type: "presence", event: "leave", member: left, members: was.members() });
         return;
+      }
+
+      if (msg.type === "share_start") {
+        // `resume` = the same browser coming back after a dropped connection: no "started sharing" line.
+        if (!room.shares.has(connId)) {
+          if (room.shares.size >= SHARE_LIMITS.sharesPerRoom) {
+            throw new ChatError("rate_limited", `Only ${SHARE_LIMITS.sharesPerRoom} people can share their screen at once in a room.`);
+          }
+          room.shares.set(connId, { connId, authorId: member.authorId, name: member.name, color: member.color, startedAt: Date.now() });
+        }
+        return broadcast(room, sharesMessage(room, { kind: msg.resume === true ? "resume" : "start", connId, name: member.name, authorId: member.authorId }));
+      }
+      if (msg.type === "share_stop") {
+        const share = room.shares.get(connId);
+        if (!share) return;
+        room.shares.delete(connId);
+        return broadcast(room, sharesMessage(room, { kind: "stop", connId, name: share.name, authorId: share.authorId }));
+      }
+      if (msg.type === "rtc") {
+        // A set-up message for one other connection in this room (never stored).
+        if (JSON.stringify(msg).length > SHARE_LIMITS.rtcBytes + 1000) throw new ChatError("too_large", "Screen-share set-up message too large.");
+        if (!rtcAllowance()) throw new ChatError("rate_limited", "Too many screen-share messages. Try again in a moment.");
+        const data = cleanRtc(msg.data);
+        if (!data || typeof msg.to !== "string") throw new ChatError("invalid", "Bad screen-share message.");
+        if (!rtcAllowed(room, connId, msg.to, data.kind)) {
+          // Usually a share that just ended; tell the asker so it can stop waiting.
+          return send(ws, { type: "rtc", from: msg.to, data: { kind: "bye", sid: data.sid } });
+        }
+        let target = null;
+        for (const other of room.connections.keys()) if (connIds.get(other) === msg.to) { target = other; break; }
+        if (!target) return send(ws, { type: "rtc", from: msg.to, data: { kind: "bye", sid: data.sid } });
+        return send(target, { type: "rtc", from: connId, data });
       }
 
       if (msg.type === "send") {
@@ -482,6 +548,7 @@ wss.on("connection", (ws, req) => {
       }
       if (msg.type === "delete_room") {
         store.deleteRoom(room, member);
+        room.shares.clear();
         broadcast(room, { type: "room_deleted", by: member.name });
         for (const other of room.connections.keys()) other.close(4000, "room deleted");
         room.connections.clear();
@@ -506,6 +573,7 @@ wss.on("connection", (ws, req) => {
     clearInterval(refillTranslate);
     if (!room) return;
     const left = store.leave(ws, room);
+    if (store.rooms.has(room.name)) connectionGone(room, connId, { quiet: true });
     // A dropped connection (tab closed, phone locked, network lost) leaves quietly.
     if (left && store.rooms.has(room.name)) broadcast(room, { type: "members", members: room.members() });
   });
@@ -539,7 +607,7 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
 }
 
 server.listen(PORT, () => {
-  console.log(`Flare server on http://localhost:${PORT}${GIPHY_API_KEY ? "" : " (GIF search off: set GIPHY_API_KEY)"}${translator.enabled ? ` (translation: ${translator.provider})` : " (translation off: set ANTHROPIC_API_KEY or DEEPL_API_KEY)"}${vapid ? " (web push on)" : " (web push off: set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)"}${previews.enabled ? " (link previews on)" : " (link previews off)"}`);
+  console.log(`Flare server on http://localhost:${PORT}${GIPHY_API_KEY ? "" : " (GIF search off: set GIPHY_API_KEY)"}${translator.enabled ? ` (translation: ${translator.provider})` : " (translation off: set ANTHROPIC_API_KEY or DEEPL_API_KEY)"}${vapid ? " (web push on)" : " (web push off: set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)"}${previews.enabled ? " (link previews on)" : " (link previews off)"}${ice.turn ? " (screen share: STUN + TURN)" : " (screen share: STUN only)"}`);
 });
 
 export { server, store };

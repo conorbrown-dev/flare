@@ -92,6 +92,7 @@ class Room {
     this.background = saved?.background ?? null; // custom background image (data URL); null = default space scene
     this.agentToken = saved?.agentToken ?? null; // { hash, createdAt }: lets an agent post here; set by the owner
     this.pushSubs = saved?.pushSubs ?? new Map(); // endpoint -> { endpoint, p256dh, auth, authorId, createdAt }: Web Push devices
+    this.shares = new Map(); // connId -> { connId, authorId, name, color, startedAt }: screens being shared right now (memory only)
   }
 
   get hasPassword() { return this.password !== null; }

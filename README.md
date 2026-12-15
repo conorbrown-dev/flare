@@ -36,6 +36,7 @@ To try it on your phone during development, open `http://<your-computer's-LAN-IP
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | — | Turn on lock-screen notifications (Web Push). Make a pair with `npm run vapid-keys`. Keep the private key secret; changing the pair means everyone turns lock-screen notifications on again. |
 | `VAPID_SUBJECT` | `https://` + `RAILWAY_PUBLIC_DOMAIN` | Contact address the push services see: this site's `https://` address or a `mailto:` address. |
 | `LINK_PREVIEWS` | on | Set to `off` to stop fetching link previews. |
+| `TURN_KEY_ID`, `TURN_KEY_API_TOKEN` | — | Optional relay for screen sharing (a Cloudflare Realtime TURN key). Without them, sharing uses free public STUN servers only. |
 
 ## Posting into a room with a token (notifications)
 
@@ -80,6 +81,15 @@ Replies: `201 {"id", "seq", "room"}` on success, `401` for a missing or wrong to
 **Rotating a token:** for the owner's token, use **Make a new token** in the room menu. For a `NOTIFY_TOKENS` token, make a new one, replace it in the variable and redeploy; the old one stops working at once. To switch over without a gap, list both for a while (`work-notifications=NEW,work-notifications=OLD`), then remove the old one.
 
 Agent posts are also sent as lock-screen notifications to devices that turned them on for the room (see below).
+
+## Screen sharing
+
+On a computer, the screen button in a room's header (or "Share your screen" in the menu) lets someone share a screen, window or tab. Everyone in the room sees "Ann is sharing their screen" with a Watch button, and the video plays above the chat.
+
+- The video goes straight from the sharer's browser to each viewer (WebRTC). The server only passes the set-up messages between two people in the same room, so the room's password still decides who can watch. Nothing is recorded or stored.
+- Up to 8 people can watch one share, since the sharer's upload carries each viewer; up to 3 people can share at once in a room.
+- Phones can watch but can't share: mobile browsers, iPhone's included, don't offer screen capture to web pages.
+- By default browsers find each other with public STUN servers (Cloudflare and Google). That works on most home and office networks; on a few strict networks the video won't connect. Setting `TURN_KEY_ID` and `TURN_KEY_API_TOKEN` to a Cloudflare Realtime TURN key adds a relay for those cases (Cloudflare lists the first 1,000 GB a month as free, then $0.05 per GB).
 
 ## How each requirement is met
 

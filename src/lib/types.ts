@@ -42,4 +42,7 @@ export type SystemLine = { id: string; afterSeq: number; text: string; at: numbe
 
 export type Me = Member & { isOwner: boolean };
 
+/** Someone sharing their screen in the room right now. `connId` is the tab that shares. */
+export type Share = { connId: string; authorId: string; name: string; color: number; startedAt: number };
+
 export type Outgoing = { kind: Message["kind"]; text?: string; src?: string; lang?: string; translateTo?: string | null };

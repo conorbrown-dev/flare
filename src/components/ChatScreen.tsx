@@ -10,6 +10,8 @@ import {
 import { playMessageSound, primeSound } from "../lib/sound";
 import type { Message } from "../lib/types";
 import { useChat, type ChatEvent } from "../lib/useChat";
+import { useScreenShare } from "../lib/useScreenShare";
+import { ScreenShareView } from "./ScreenShareView";
 import { Composer, type ComposerHandle } from "./Composer";
 import { EmojiPicker } from "./EmojiPicker";
 import { MessageItem } from "./MessageItem";
@@ -75,6 +77,7 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
   });
   const dismissPushOffer = () => { setPushOfferDismissed(true); try { localStorage.setItem(`chat.pushOffered.${room}`, "1"); } catch { /* ignore */ } };
   const [dragging, setDragging] = useState(false);
+  const myIdRef = useRef<string | null>(null);
   const deletedByMe = useRef(false);
   const deletedBy = useRef("");
 
@@ -117,6 +120,8 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
       if (e.result !== "sent") toast(e.result === "gone"
         ? "This device's push subscription has expired. Turn lock-screen notifications off and on again."
         : "The push service didn't take the test. Try again in a minute.", "error");
+    } else if (e.type === "share") {
+      if (e.kind === "start" && e.authorId !== myIdRef.current && away) notify(`#${room}`, `${e.name} is sharing their screen`, `room-${room}-share`);
     } else if (e.type === "deleted") {
       deletedBy.current = e.by;
       notify(`#${room}`, `${e.by} deleted this room`);
@@ -124,6 +129,14 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
   }, [room, toast]);
 
   const chat = useChat({ room, name, password, announce, onEvent });
+  myIdRef.current = chat.me?.authorId ?? null;
+  const screen = useScreenShare(chat, useCallback((m: string) => toast(m, "error"), [toast]));
+  const otherShares = chat.shares.filter((s) => s.connId !== chat.connId);
+  function toggleScreenShare() {
+    setSheet(null);
+    if (screen.sharing) { screen.stopSharing(); toast("You stopped sharing your screen."); }
+    else void screen.startSharing();
+  }
 
   // Lock-screen notifications were on: hand this device's subscription to the chat,
   // which sends it on every join. If the browser dropped it, offer to turn it on again.
@@ -411,6 +424,14 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
             {status === "open" && me && <span style={{ color: colorFor(me.color) }}>{me.name}</span>}
           </p>
         </div>
+        {screen.supported && status === "open" && (
+          <button className={`icon-btn !w-11 !h-11 ${screen.sharing ? "!text-primary" : ""}`} onClick={toggleScreenShare} aria-pressed={screen.sharing} aria-label={screen.sharing ? "Stop sharing your screen" : "Share your screen"} title={screen.sharing ? "Stop sharing your screen" : "Share your screen"}>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="2.5" y="4" width="19" height="13" /><path d="M8 21h8M12 17v4" />
+              {screen.sharing ? <path d="M9 8.5l6 5M15 8.5l-6 5" /> : <path d="M12 14V7.5M9 10l3-3 3 3" />}
+            </svg>
+          </button>
+        )}
         <button className={`icon-btn !w-11 !h-11 ${notifyOn ? "!text-primary" : ""}`} onClick={toggleNotifications} aria-pressed={notifyOn} aria-label={notifyOn ? "Turn notifications off" : "Turn notifications on"} title={notifyOn ? "Notifications on" : "Notifications off"}>
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
             <path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9M10 20a2.2 2.2 0 0 0 4 0" />
@@ -446,6 +467,30 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
         <div className="flex-none px-3 py-1.5 text-[12px] bg-panel-2 border-b border-primary-dim text-text" role="status">
           Connection lost. Reconnecting… messages you send will go out when it's back.
         </div>
+      )}
+
+      {screen.sharing && (
+        <div className="flex-none flex items-center gap-2 px-3 py-2 text-[13px] bg-panel-2 border-b border-primary-dim" role="status">
+          <span className="text-primary" aria-hidden="true">●</span>
+          <span className="flex-1">You're sharing your screen · {screen.viewers === 0 ? "nobody watching yet" : `${screen.viewers} watching`}</span>
+          <button className="btn primary !py-1 !px-3 !min-h-0" onClick={toggleScreenShare}>Stop sharing</button>
+        </div>
+      )}
+
+      {status === "open" && otherShares.filter((s) => !(screen.watching && screen.watching.authorId === s.authorId)).map((s) => (
+        <div key={s.connId} className="flex-none flex items-center gap-2 px-3 py-2 text-[13px] bg-panel/90 border-b border-line" role="region" aria-label={`${s.name} is sharing their screen`}>
+          <span className="flex-1 truncate"><span style={{ color: colorFor(s.color) }}>{s.name}</span> is sharing {s.authorId === me?.authorId ? "a screen from another tab" : "their screen"}</span>
+          <button className="btn primary !py-1 !px-3 !min-h-0" onClick={() => screen.watch(s)}>Watch</button>
+        </div>
+      ))}
+
+      {screen.watching && (
+        <ScreenShareView
+          watching={screen.watching}
+          stillSharing={otherShares.some((s) => s.authorId === screen.watching!.authorId)}
+          onRetry={() => { const s = otherShares.find((x) => x.authorId === screen.watching!.authorId); if (s) screen.watch(s); }}
+          onClose={screen.stopWatching}
+        />
       )}
 
       {/* Toasts */}
@@ -526,6 +571,10 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
         <Sheet title={`#${room}`} onClose={() => setSheet(null)}>
           <div className="flex flex-col gap-2">
             <button className="btn text-left !py-3" onClick={shareLink}>Share room link</button>
+            <button className="btn text-left !py-3" onClick={toggleScreenShare}>
+              {screen.sharing ? "Stop sharing your screen" : "Share your screen"}
+              {!screen.supported && <span className="text-dim text-[12px] ml-1">computer only</span>}
+            </button>
             <button className="btn text-left !py-3" onClick={() => setSheet("language")}>
               Language… <span className="text-dim text-[12px] ml-1">{nativeName(myLang)}{translateTo && canTranslate ? ` → ${nativeName(translateTo)}` : ""}</span>
             </button>
