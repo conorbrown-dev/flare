@@ -11,7 +11,9 @@
 //   ```
 // The word after the opening ``` names the language (see highlight.js). The opening ``` starts
 // a line or follows a space; the closing ``` ends a line or the message. Nothing inside a
-// block is formatted, and a ``` that never closes is shown as typed.
+// block is formatted. When the closing ``` is left off, a block whose opening ``` sits on a
+// line of its own runs to the end of the message; any other ``` that never closes is shown
+// as typed.
 //
 // Rules, close to Markdown's but stricter for chat:
 // - Markers only work at word edges: `2*3*4`, `snake_case_name` and `foo**bar**` stay as typed.
@@ -91,8 +93,14 @@ export function splitCodeBlocks(text) {
       bodyStart = lineEnd + 1;
     }
     CLOSE_RE.lastIndex = bodyStart;
-    const close = CLOSE_RE.exec(src);
-    if (!close) break; // no closing fence anywhere after this: the rest is plain text
+    let close = CLOSE_RE.exec(src);
+    if (!close) {
+      // No closing fence. When the opening ``` (and its language) sits on a line of its own,
+      // the block runs to the end of the message, as in Markdown. A lone ``` inside a
+      // sentence stays as typed.
+      if (bodyStart === afterOpen) break;
+      close = Object.assign([""], { index: src.length });
+    }
     let code = src.slice(bodyStart, close.index);
     if (code.endsWith("\n")) code = code.slice(0, -1);
     if (!code.trim()) continue; // ``` ``` with nothing inside stays as typed

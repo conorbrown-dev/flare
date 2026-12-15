@@ -67,10 +67,16 @@ test("nothing inside a code block is formatted", () => {
 });
 
 test("backticks that don't make a block stay as typed", () => {
-  for (const s of ["```unclosed\ncode", "a```b```", "``` ```", "``````", "``inline``", "`one`"]) {
+  for (const s of ["try ```this", "a```b```", "``` ```", "``````", "```", "```\n", "``inline``", "`one`"]) {
     assert.equal(plainText(s), s, s);
     assert.equal(hasFormatting(s), false, s);
   }
+});
+
+test("a block with no closing fence runs to the end of the message", () => {
+  assert.deepEqual(p("```cs\nvar temp = \"test\";"), [{ code: 'var temp = "test";', lang: "cs" }]);
+  assert.deepEqual(p("look:\n```py\nx = 1\ny = 2\n"), ["look:", { code: "x = 1\ny = 2", lang: "py" }]);
+  assert.deepEqual(p("```\nno language"), [{ code: "no language", lang: null }]);
 });
 
 test("plain text keeps a code block's lines without the fences", () => {
