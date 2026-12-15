@@ -23,6 +23,17 @@ import { plainText } from "../../shared/format.js";
 
 type Toast = { id: string; text: string; tone?: "error" };
 
+// Room menu buttons: two to a row, short enough that the whole menu fits on a phone.
+const MENU_BTN = "btn text-left !py-2.5 !px-3 text-[13px] leading-snug min-w-0";
+function MenuGroup({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <section aria-label={label}>
+      <p className="text-[11px] uppercase tracking-[0.1em] text-dim mb-1.5">{label}</p>
+      <div className="grid grid-cols-2 gap-2">{children}</div>
+    </section>
+  );
+}
+
 type Props = {
   room: string;
   /** The orbit (topic channel) in the address, if any. */
@@ -715,76 +726,82 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
 
       {sheet === "menu" && (
         <Sheet title={`#${room}`} onClose={() => setSheet(null)}>
-          <div className="flex flex-col gap-2">
-            <button className="btn text-left !py-3" onClick={shareLink}>{chat.channel === MAIN ? "Share room link" : "Share this orbit's link"}</button>
-            <button className="btn text-left !py-3" onClick={() => setSheet("orbits")}>
-              Orbits… <span className="text-dim text-[12px] ml-1">{chat.orbits.length || 1}</span>
-            </button>
-            <button className="btn text-left !py-3" onClick={toggleScreenShare}>
-              {screen.sharing ? "Stop sharing your screen" : "Share your screen"}
-              {!screen.supported && <span className="text-dim text-[12px] ml-1">computer only</span>}
-            </button>
-            <button className="btn text-left !py-3 !flex items-center gap-2" onClick={() => setSheet("color")}>
-              Your name color… <span className="w-3 h-3 flex-none" style={{ background: colorFor(me?.color ?? 0) }} aria-hidden="true" /><span className="text-[12px]" style={{ color: colorFor(me?.color ?? 0) }}>{colorName(me?.color ?? 0)}</span>
-            </button>
-            <button className="btn text-left !py-3 !flex items-center gap-2" onClick={() => setSheet("theme")}>
-              App theme color… <span className="w-3 h-3 flex-none bg-primary" aria-hidden="true" /><span className="text-[12px] text-primary">{themeName(themeColor)}</span>
-            </button>
-            <button className="btn text-left !py-3" onClick={() => setSheet("language")}>
-              Language… <span className="text-dim text-[12px] ml-1">{nativeName(myLang)}{translateTo && canTranslate ? ` → ${nativeName(translateTo)}` : ""}</span>
-            </button>
-            {me?.isOwner && (
-              <button className="btn text-left !py-3" onClick={() => setSheet("background")}>Change background…</button>
-            )}
-            {me?.isOwner && (
-              <button className="btn text-left !py-3" onClick={() => setSheet("agent-token")}>
-                Agent token… <span className="text-dim text-[12px] ml-1">{chat.agentTokenSetAt ? "on" : "off"}</span>
+          {/* Grouped two to a row so the whole menu fits on a phone screen; it scrolls if it ever doesn't. */}
+          <div className="flex flex-col gap-3">
+            <MenuGroup label="Room">
+              <button className={MENU_BTN} onClick={shareLink}>{chat.channel === MAIN ? "Share room link" : "Share orbit link"}</button>
+              <button className={MENU_BTN} onClick={() => setSheet("orbits")}>
+                Orbits… <span className="text-dim text-[12px] ml-1">{chat.orbits.length || 1}</span>
               </button>
-            )}
-            <button className="btn text-left !py-3" onClick={() => { setSheet(null); toggleNotifications(); }}>
-              {notifyOn ? "Turn notifications off" : "Turn notifications on"}
-            </button>
-            {canPush && (
-              <button className="btn text-left !py-3" onClick={togglePush}>
-                {pushOn ? "Turn lock-screen notifications off" : "Turn lock-screen notifications on"}
+              <button className={MENU_BTN} onClick={toggleScreenShare}>
+                {screen.sharing ? "Stop sharing screen" : "Share your screen"}
+                {!screen.supported && <span className="text-dim text-[12px] ml-1">computer only</span>}
               </button>
-            )}
-            <button className="btn text-left !py-3" onClick={toggleSound} aria-pressed={soundOn}>
-              Message sound <span className="text-dim text-[12px] ml-1">{soundOn ? "on" : "off"}</span>
-            </button>
-            <button className="btn text-left !py-3" onClick={toggleBlurMedia} aria-pressed={blurMedia}>
-              Blur images and link previews <span className="text-dim text-[12px] ml-1">{blurMedia ? "on" : "off"}</span>
-            </button>
-            {notifyOn && (
-              <button className="btn text-left !py-3" onClick={testNotification}>Send a test notification</button>
-            )}
-            {pushOn && (
-              <button className="btn text-left !py-3" onClick={testPush}>Test lock-screen notification (10 s)</button>
-            )}
-            {chat.signIn && passkeysSupported() && (
-              <button className="btn text-left !py-3" onClick={togglePasskey} disabled={passkeyBusy}>
-                {chat.signIn.passkeys ? "Turn off Face ID or fingerprint" : "Open with Face ID or fingerprint"}
-                <span className="text-dim text-[12px] ml-1">{chat.signIn.passkeys ? "on" : "off"}</span>
+              {me?.isOwner && <button className={MENU_BTN} onClick={() => setSheet("background")}>Background…</button>}
+              {me?.isOwner && (
+                <button className={MENU_BTN} onClick={() => setSheet("agent-token")}>
+                  Agent token… <span className="text-dim text-[12px] ml-1">{chat.agentTokenSetAt ? "on" : "off"}</span>
+                </button>
+              )}
+            </MenuGroup>
+            <MenuGroup label="Look and language">
+              <button className={`${MENU_BTN} !flex items-center gap-1.5`} onClick={() => setSheet("color")}>
+                <span className="w-3 h-3 flex-none" style={{ background: colorFor(me?.color ?? 0) }} aria-hidden="true" />
+                <span className="truncate">Name color…</span>
+                <span className="text-[12px] truncate" style={{ color: colorFor(me?.color ?? 0) }}>{colorName(me?.color ?? 0)}</span>
               </button>
-            )}
-            {chat.signIn && me?.isOwner && (
-              <button className="btn text-left !py-3" onClick={() => setSheet("sign-out-devices")}>Sign out saved devices…</button>
-            )}
-            <a
-              className="btn text-left !py-3 no-underline"
-              href="/"
-              onClick={(e) => { e.preventDefault(); setSheet(null); savePassword(room, null); chat.leave().then(() => location.assign("/")); }}
-            >Leave room</a>
-            {me?.isOwner && (
-              <button className="btn text-left !py-3 !text-primary !border-primary-dim" onClick={() => setSheet("delete-room")}>Delete room…</button>
-            )}
+              <button className={`${MENU_BTN} !flex items-center gap-1.5`} onClick={() => setSheet("theme")}>
+                <span className="w-3 h-3 flex-none bg-primary" aria-hidden="true" />
+                <span className="truncate">Theme color…</span>
+                <span className="text-[12px] text-primary truncate">{themeName(themeColor)}</span>
+              </button>
+              <button className={MENU_BTN} onClick={() => setSheet("language")}>
+                Language… <span className="text-dim text-[12px] ml-1">{nativeName(myLang)}{translateTo && canTranslate ? ` → ${nativeName(translateTo)}` : ""}</span>
+              </button>
+              <button className={MENU_BTN} onClick={toggleBlurMedia} aria-pressed={blurMedia}>
+                Blur images <span className="text-dim text-[12px] ml-1">{blurMedia ? "on" : "off"}</span>
+              </button>
+            </MenuGroup>
+            <MenuGroup label="Alerts">
+              <button className={MENU_BTN} onClick={() => { setSheet(null); toggleNotifications(); }} aria-pressed={notifyOn}>
+                Notifications <span className="text-dim text-[12px] ml-1">{notifyOn ? "on" : "off"}</span>
+              </button>
+              {canPush && (
+                <button className={MENU_BTN} onClick={togglePush} aria-pressed={pushOn}>
+                  Lock screen <span className="text-dim text-[12px] ml-1">{pushOn ? "on" : "off"}</span>
+                </button>
+              )}
+              <button className={MENU_BTN} onClick={toggleSound} aria-pressed={soundOn}>
+                Message sound <span className="text-dim text-[12px] ml-1">{soundOn ? "on" : "off"}</span>
+              </button>
+              {notifyOn && <button className={MENU_BTN} onClick={testNotification}>Test notification</button>}
+              {pushOn && <button className={MENU_BTN} onClick={testPush}>Test lock screen (10 s)</button>}
+            </MenuGroup>
+            <MenuGroup label="Sign-in">
+              {chat.signIn && passkeysSupported() && (
+                <button className={MENU_BTN} onClick={togglePasskey} disabled={passkeyBusy} aria-pressed={!!chat.signIn.passkeys}>
+                  Face ID / fingerprint <span className="text-dim text-[12px] ml-1">{chat.signIn.passkeys ? "on" : "off"}</span>
+                </button>
+              )}
+              {chat.signIn && me?.isOwner && (
+                <button className={MENU_BTN} onClick={() => setSheet("sign-out-devices")}>Sign out devices…</button>
+              )}
+              <a
+                className={`${MENU_BTN} no-underline`}
+                href="/"
+                onClick={(e) => { e.preventDefault(); setSheet(null); savePassword(room, null); chat.leave().then(() => location.assign("/")); }}
+              >Leave room</a>
+              {me?.isOwner && (
+                <button className={`${MENU_BTN} !text-primary !border-primary-dim`} onClick={() => setSheet("delete-room")}>Delete room…</button>
+              )}
+            </MenuGroup>
           </div>
-          {chat.signIn && (
+          {(chat.signIn || me?.isOwner) && (
             <p className="text-[12px] text-dim mt-3">
-              This device stays signed in to #{room} for {chat.signIn.days} days after you last open it, even when your phone locks or the app closes. Leave room signs it out.
+              {chat.signIn && <>This device stays signed in to #{room} for {chat.signIn.days} days after you last open it. Leave room signs it out. </>}
+              {me?.isOwner && <>You started this room, so you can change its background, give AI agents a token, or delete it.</>}
             </p>
           )}
-          {me?.isOwner && <p className="text-[12px] text-dim mt-3">You started this room, so you can change its background, give AI agents a token to post here, or delete it.</p>}
         </Sheet>
       )}
 
@@ -792,7 +809,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
         <Sheet title="Your name color" onClose={() => setSheet(null)}>
           <p className="text-[13px] text-dim mb-3">
             Pick how your name shows in #{room}. Everyone here sees it, and your earlier messages here change too. Colors someone here is using right now are taken.
-            To change the color of buttons and highlights instead, use App theme color in the room menu.
+            To change the color of buttons and highlights instead, use Theme color in the room menu.
           </p>
           <div className="grid grid-cols-4 gap-2">
             {PALETTE.map((c, i) => {

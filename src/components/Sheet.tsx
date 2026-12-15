@@ -25,7 +25,7 @@ export function Sheet({ title, onClose, children, footer }: { title: string; onC
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M3 3l10 10M13 3 3 13" /></svg>
           </button>
         </div>
-        <div className="flex-1 min-h-0 flex flex-col">{children}</div>
+        <div className="flex-1 min-h-0 flex flex-col overflow-y-auto overscroll-contain">{children}</div>
         {footer && <div className="footer">{footer}</div>}
       </div>
     </div>
