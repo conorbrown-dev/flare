@@ -203,8 +203,11 @@ test("parsing NOTIFY_TOKENS", () => {
 
 test("building the message text", () => {
   const limits = { maxText: 4000, maxName: 24 };
-  assert.deepEqual(buildNotification({ text: " hi " }, limits), { text: "hi", name: "Notifier" });
-  assert.deepEqual(buildNotification({ title: "Done" }, limits), { text: "Done", name: "Notifier" });
+  assert.deepEqual(buildNotification({ text: " hi " }, limits), { text: "hi", name: "Notifier", channel: "main" });
+  assert.deepEqual(buildNotification({ title: "Done" }, limits), { text: "Done", name: "Notifier", channel: "main" });
+  assert.deepEqual(buildNotification({ text: "hi", orbit: "Builds" }, limits), { text: "hi", name: "Notifier", channel: "builds" });
+  assert.deepEqual(buildNotification({ text: "hi", channel: "ops" }, limits), { text: "hi", name: "Notifier", channel: "ops" });
+  assert.throws(() => buildNotification({ text: "hi", orbit: "no spaces" }, limits));
   assert.throws(() => buildNotification({ link: "https://x.test" }, limits));
   assert.throws(() => buildNotification([], limits));
 });

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-import { RoomStore, ChatError, publicMessage, LIMITS, normalizeRoomName } from "./rooms.js";
+import { RoomStore, ChatError, publicMessage, LIMITS, normalizeRoomName, DEFAULT_CHANNEL } from "./rooms.js";
 import { Db } from "./db.js";
 import { createTranslator, isLanguage } from "./translate.js";
 import { parseNotifyTokens, tokenAllows, bearerToken, readJson, buildNotification, NOTIFY_LIMITS } from "./notify.js";
@@ -200,9 +200,15 @@ async function handleNotify(req, res, rawRoom) {
   const target = store.get(name);
   if (!target) return json(res, 404, { error: `Room ${name} doesn't exist yet. Open /${name} in a browser to create it (and give it a password), then try again.` });
   if (target !== room && !(store.agentTokenAllows(target, token) || tokenAllows(notifyTokens, name, token))) return json(res, 401, { error: "Missing or wrong token for this room." });
+  let message;
+  try {
+    message = store.postNotification(target, built);
+  } catch (err) {
+    if (err instanceof ChatError) return json(res, 404, { error: err.message });
+    throw err;
+  }
   bucket.tokens -= 1;
-  const message = store.postNotification(target, built);
-  broadcast(target, { type: "message", message: publicMessage(message) });
+  deliverMessage(target, message);
   pushToRoom(target, message);
   attachPreview(target, message);
   return json(res, 201, { id: message.id, seq: message.seq, room: name });
@@ -221,7 +227,7 @@ function attachPreview(room, message) {
   previews.preview(url).then((preview) => {
     if (!preview || store.rooms.get(room.name) !== room) return;
     const saved = store.savePreview(room, message.id, url, preview);
-    if (saved) broadcast(room, { type: "message_updated", message: publicMessage(saved) });
+    if (saved) broadcastOrbit(room, saved.channel, { type: "message_updated", message: publicMessage(saved) });
   }).catch((err) => console.error("link preview:", err));
 }
 
@@ -231,10 +237,11 @@ function attachPreview(room, message) {
 // whether the chat is on screen right now. A device looking at the room gets no push.
 const connPush = new WeakMap(); // ws -> { endpoint, looking }
 
-function deviceIsLooking(room, endpoint) {
-  for (const ws of room.connections.keys()) {
+/** True if the device has this orbit of the room on screen (looking at another orbit still gets a push). */
+function deviceIsLooking(room, endpoint, channel) {
+  for (const [ws, member] of room.connections) {
     const p = connPush.get(ws);
-    if (p?.endpoint === endpoint && p.looking && ws.readyState === ws.OPEN) return true;
+    if (p?.endpoint === endpoint && p.looking && member.channel === channel && ws.readyState === ws.OPEN) return true;
   }
   return false;
 }
@@ -251,10 +258,10 @@ async function pushTo(roomName, sub, payload) {
 /** Pushes a new message to every subscribed device in the room, except the sender's and any on screen. */
 function pushToRoom(room, message) {
   if (!vapid || room.pushSubs.size === 0) return;
-  const payload = messageNotification(room.name, message);
+  const payload = messageNotification(room.name, message, room.channels.get(message.channel)?.name);
   for (const sub of room.pushSubs.values()) {
     if (sub.authorId === message.authorId) continue;
-    if (deviceIsLooking(room, sub.endpoint)) continue;
+    if (deviceIsLooking(room, sub.endpoint, message.channel)) continue;
     pushTo(room.name, sub, payload).catch((err) => console.error("push:", err));
   }
 }
@@ -270,6 +277,40 @@ function send(ws, msg) {
 function broadcast(room, msg) {
   const data = JSON.stringify(msg);
   for (const ws of room.connections.keys()) if (ws.readyState === ws.OPEN) ws.send(data);
+}
+
+/** Sends to the connections looking at one orbit (and, with `authorId`, to that person's other tabs too). */
+function broadcastOrbit(room, channel, msg, authorId = null) {
+  const data = JSON.stringify(msg);
+  for (const [ws, member] of room.connections) {
+    if ((member.channel === channel || member.authorId === authorId) && ws.readyState === ws.OPEN) ws.send(data);
+  }
+}
+
+const ACTIVITY_TEXT = 200;
+
+/**
+ * A new message: everyone looking at its orbit gets it in full (so do the author's own
+ * tabs, to confirm it). Everyone else in the room gets a short note for unread dots
+ * and notifications, without images, so a busy orbit costs other orbits little.
+ */
+function deliverMessage(room, message) {
+  const full = JSON.stringify({ type: "message", message: publicMessage(message) });
+  const text = message.text && message.text.length > ACTIVITY_TEXT ? `${message.text.slice(0, ACTIVITY_TEXT - 1)}…` : message.text;
+  const note = JSON.stringify({
+    type: "orbit_activity",
+    channel: message.channel,
+    seq: message.seq,
+    message: { id: message.id, authorId: message.authorId, name: message.name, kind: message.kind, text, bot: message.bot || undefined },
+  });
+  for (const [ws, member] of room.connections) {
+    if (ws.readyState !== ws.OPEN) continue;
+    ws.send(member.channel === message.channel || member.authorId === message.authorId ? full : note);
+  }
+}
+
+function orbitsMessage(room, event) {
+  return { type: "orbits", channels: room.publicChannels(), event };
 }
 
 /**
@@ -296,7 +337,7 @@ function translateMessage(room, message, to, requester = null) {
       const saved = store.saveTranslation(room, message.id, sourceText, to, text);
       if (!saved || !store.rooms.has(room.name)) return;
       const update = { type: "message_updated", message: publicMessage(saved) };
-      if (to === saved.sentLang) broadcast(room, update);
+      if (to === saved.sentLang) broadcastOrbit(room, saved.channel, update);
       else for (const ws of waiting) send(ws, update);
     })
     .catch((err) => {
@@ -306,7 +347,7 @@ function translateMessage(room, message, to, requester = null) {
       if (!store.rooms.has(room.name) || message.text !== sourceText) return;
       if (to === message.sentLang) {
         message.translationFailed = true;
-        broadcast(room, { type: "message_updated", message: publicMessage(message) });
+        broadcastOrbit(room, message.channel, { type: "message_updated", message: publicMessage(message) });
       } else {
         for (const ws of waiting) send(ws, { type: "error", code: "translation_failed", message: "Couldn't translate that message right now.", request: "translate", id: message.id });
       }
@@ -398,7 +439,9 @@ wss.on("connection", (ws, req) => {
           // Only the owner learns whether an agent token is set (never the token itself).
           agentTokenSetAt: room.ownerId === member.authorId ? room.agentToken?.createdAt ?? null : undefined,
           members: room.members(),
-          messages: room.messages.map(publicMessage),
+          channel: member.channel, // the orbit on screen (main if the one asked for is gone)
+          channels: room.publicChannels(),
+          messages: room.channelMessages(member.channel).map(publicMessage),
         });
         if (joined.firstConnection) {
           // "X joined" only when they pressed the join button (announce). A reconnect,
@@ -460,12 +503,15 @@ wss.on("connection", (ws, req) => {
       }
 
       if (msg.type === "send") {
+        // Already arrived before the connection dropped: just confirm it to the sender again.
+        const already = store.alreadyPosted(room, member, msg.tempId);
+        if (already) return send(ws, { type: "message", message: publicMessage(already) });
         if (tokens <= 0) throw new ChatError("rate_limited", "Slow down a little.");
         tokens -= 1;
         if (!translator.enabled) delete msg.translateTo;
         const message = store.post(room, member, msg);
         if (message.sentLang && translator.enabled) message.translating = new Set([message.sentLang]);
-        broadcast(room, { type: "message", message: publicMessage(message) });
+        deliverMessage(room, message);
         pushToRoom(room, message);
         attachPreview(room, message);
         if (message.sentLang) { message.translating?.clear(); translateMessage(room, message, message.sentLang); }
@@ -511,18 +557,42 @@ wss.on("connection", (ws, req) => {
       if (msg.type === "edit") {
         const message = store.edit(room, member, msg);
         if (message.sentLang && translator.enabled) { message.translating = new Set([message.sentLang]); }
-        broadcast(room, { type: "message_updated", message: publicMessage(message) });
+        broadcastOrbit(room, message.channel, { type: "message_updated", message: publicMessage(message) });
         attachPreview(room, message);
         if (message.sentLang) { message.translating?.clear(); translateMessage(room, message, message.sentLang); }
         return;
       }
       if (msg.type === "delete") {
         const message = store.delete(room, member, msg);
-        return broadcast(room, { type: "message_deleted", id: message.id });
+        return broadcastOrbit(room, message.channel, { type: "message_deleted", id: message.id });
       }
       if (msg.type === "react") {
         const message = store.react(room, member, msg);
-        return broadcast(room, { type: "message_updated", message: publicMessage(message) });
+        return broadcastOrbit(room, message.channel, { type: "message_updated", message: publicMessage(message) });
+      }
+      if (msg.type === "view") {
+        // Switch this tab to another orbit: send its messages, and tell the room where they are.
+        const channel = store.view(room, ws, msg.channel);
+        send(ws, { type: "orbit_messages", channel, messages: room.channelMessages(channel).map(publicMessage) });
+        return broadcast(room, { type: "members", members: room.members() });
+      }
+      if (msg.type === "create_orbit") {
+        if (tokens <= 0) throw new ChatError("rate_limited", "Slow down a little.");
+        tokens -= 1;
+        const channel = store.createChannel(room, member, msg);
+        return broadcast(room, orbitsMessage(room, { kind: "create", id: channel.id, name: channel.name, by: member.name, authorId: member.authorId }));
+      }
+      if (msg.type === "rename_orbit") {
+        const { channel, old } = store.renameChannel(room, member, msg);
+        return broadcast(room, orbitsMessage(room, { kind: "rename", id: channel.id, name: channel.name, old, by: member.name, authorId: member.authorId }));
+      }
+      if (msg.type === "delete_orbit") {
+        const { channel, moved } = store.deleteChannel(room, member, msg);
+        broadcast(room, orbitsMessage(room, { kind: "delete", id: channel.id, name: channel.name, by: member.name, authorId: member.authorId }));
+        const main = JSON.stringify({ type: "orbit_messages", channel: DEFAULT_CHANNEL, messages: room.channelMessages(DEFAULT_CHANNEL).map(publicMessage) });
+        for (const other of moved) if (other.readyState === other.OPEN) other.send(main);
+        if (moved.length) broadcast(room, { type: "members", members: room.members() });
+        return;
       }
       if (msg.type === "translate") {
         if (!translator.enabled) throw new ChatError("invalid", "Translation isn't set up on this server.");

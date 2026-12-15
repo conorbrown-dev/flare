@@ -105,6 +105,8 @@ test("only real push services are accepted as endpoints", () => {
 
 test("notification text for messages, images and GIFs", () => {
   assert.deepEqual(messageNotification("dev", { name: "Ana", kind: "text", text: "hello" }), { title: "Ana · #dev", body: "hello", tag: "room-dev", url: "/dev" });
+  assert.deepEqual(messageNotification("dev", { name: "Ana", kind: "text", text: "hi", channel: "main" }), { title: "Ana · #dev", body: "hi", tag: "room-dev", url: "/dev" });
+  assert.deepEqual(messageNotification("dev", { name: "Ana", kind: "text", text: "hi", channel: "builds" }, "Builds"), { title: "Ana · #dev › Builds", body: "hi", tag: "room-dev-builds", url: "/dev/builds" });
   assert.equal(messageNotification("dev", { name: "Ana", kind: "gif", src: "x" }).body, "sent a GIF");
   assert.equal(messageNotification("dev", { name: "Ana", kind: "image", src: "x" }).body, "📷 sent an image");
   assert.equal(messageNotification("dev", { name: "Ana", kind: "text", text: "y".repeat(1000) }).body.length, 240);

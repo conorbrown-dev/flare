@@ -141,10 +141,17 @@ export async function sendPush(vapid, sub, payload, { fetchImpl = fetch, timeout
 }
 
 /** What a phone shows for a new message. */
-export function messageNotification(room, message) {
+export function messageNotification(room, message, orbitName = null) {
   let body = message.text ?? "";
   if (message.kind === "image") body = message.text ? `📷 ${message.text}` : "📷 sent an image";
   else if (message.kind === "gif") body = "sent a GIF";
   if (body.length > PUSH_LIMITS.body) body = `${body.slice(0, PUSH_LIMITS.body - 1)}…`;
-  return { title: `${message.name} · #${room}`, body, tag: `room-${room}`, url: `/${room}` };
+  // Messages in the main orbit look as they always did; others name their orbit and open it.
+  const channel = message.channel && message.channel !== "main" ? message.channel : null;
+  return {
+    title: channel ? `${message.name} · #${room} › ${orbitName ?? channel}` : `${message.name} · #${room}`,
+    body,
+    tag: channel ? `room-${room}-${channel}` : `room-${room}`,
+    url: channel ? `/${room}/${channel}` : `/${room}`,
+  };
 }

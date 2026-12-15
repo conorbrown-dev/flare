@@ -1,4 +1,12 @@
-export type Member = { authorId: string; name: string; color: number };
+/** `channel` is the orbit that person has on screen. */
+export type Member = { authorId: string; name: string; color: number; channel?: string };
+
+/**
+ * An orbit: a topic channel inside a room. Its `id` is its address (/room/<id>) and
+ * never changes; `name` can be renamed. "main" always exists and holds the room's
+ * older messages. `lastSeq` is the newest message's sequence number, for unread dots.
+ */
+export type Orbit = { id: string; name: string; createdBy: string; createdAt: number; lastSeq: number };
 
 /** A link's preview, made by the server. `image` is a same-site address (/api/link-image/...). */
 export type LinkPreview = {
@@ -21,6 +29,7 @@ export type Message = {
   name: string;
   color: number;
   kind: "text" | "image" | "gif";
+  channel?: string; // the orbit it was posted in ("main" if missing)
   text?: string;
   src?: string;
   createdAt: number;

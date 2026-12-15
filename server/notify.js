@@ -85,7 +85,7 @@ export function readJson(req, limit = NOTIFY_LIMITS.bodyBytes) {
 }
 
 /**
- * Turns { text, title, link, name } into the message text and sender name.
+ * Turns { text, title, link, name, orbit } into the message text, sender name and orbit.
  * Throws { status, error } when something is missing or too long.
  */
 export function buildNotification(body, { maxText, maxName }) {
@@ -104,5 +104,9 @@ export function buildNotification(body, { maxText, maxName }) {
   if (sender.length > maxName) throw { status: 400, error: `name is limited to ${maxName} characters.` };
   const full = [title, text, link].filter(Boolean).join("\n");
   if (full.length > maxText) throw { status: 413, error: `Messages are limited to ${maxText} characters.` };
-  return { text: full, name: sender };
+  // Which orbit to post in (its address, as in /room/<orbit>). Left out: the room's main orbit.
+  const orbit = str(body.orbit ?? body.channel);
+  if (orbit === null) throw { status: 400, error: "orbit must be a string." };
+  if (orbit && !/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(orbit)) throw { status: 400, error: "orbit must be an orbit's address, like game-night." };
+  return { text: full, name: sender, channel: orbit ? orbit.toLowerCase() : "main" };
 }

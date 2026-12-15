@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { clientId, uid } from "./storage";
-import type { Me, Member, Message, Outgoing, Share, SystemLine } from "./types";
+import type { Me, Member, Message, Orbit, Outgoing, Share, SystemLine } from "./types";
 import { DEFAULT_ICE, type RtcData } from "./screenShare";
 
 export type ChatStatus = "connecting" | "open" | "reconnecting" | "join_error" | "deleted";
@@ -13,7 +13,13 @@ export type ChatEvent =
   | { type: "background"; by: string; background: string | null }
   | { type: "push_subscribed" }
   | { type: "push_test_result"; result: "sent" | "gone" | "failed" }
-  | { type: "share"; kind: "start" | "stop" | "drop" | "resume"; name: string; authorId: string; connId: string };
+  | { type: "share"; kind: "start" | "stop" | "drop" | "resume"; name: string; authorId: string; connId: string }
+  /** A new message in an orbit this tab isn't looking at (a short note: no images). */
+  | { type: "activity"; channel: string; message: Pick<Message, "id" | "authorId" | "name" | "kind" | "text" | "bot"> }
+  /** Someone started, renamed or deleted an orbit. */
+  | { type: "orbit"; kind: "create" | "rename" | "delete"; id: string; name: string; old?: string; by: string; authorId: string; mine: boolean }
+  /** This tab now shows another orbit (after switching, or because the one on screen was deleted). */
+  | { type: "orbit_view"; channel: string };
 
 /** Screen-share set-up traffic, handed to the screen-share code (not shown in the chat). */
 export type RtcEvent =
@@ -26,6 +32,8 @@ type Options = {
   password: string | null;
   /** True when the person pressed the join button, so others see "X joined" (once). */
   announce: boolean;
+  /** The orbit to open first (from the address); main if missing or gone. */
+  channel?: string;
   onEvent: (e: ChatEvent) => void;
 };
 
@@ -40,12 +48,20 @@ function ordered(list: Message[]) {
   return [...confirmed, ...unconfirmed];
 }
 
-export function useChat({ room, name, password, announce, onEvent }: Options) {
+const MAIN = "main";
+
+export function useChat({ room, name, password, announce, channel: initialChannel, onEvent }: Options) {
   const [status, setStatus] = useState<ChatStatus>("connecting");
   const [joinError, setJoinError] = useState<{ code: string; message: string } | null>(null);
   const [me, setMe] = useState<Me | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  // Orbits: the room's topic channels, and the one this tab shows.
+  const [orbits, setOrbits] = useState<Orbit[]>([]);
+  const [channel, setChannelState] = useState(initialChannel || MAIN);
+  const [switching, setSwitching] = useState(false); // waiting for the server to send an orbit's messages
+  const channelRef = useRef(initialChannel || MAIN);
+  const setChannel = (id: string) => { channelRef.current = id; setChannelState(id); };
   const [system, setSystem] = useState<SystemLine[]>([]);
   const [background, setBackground] = useState<string | null>(null);
   // Owner only: when the room's agent token was made (null = none), and a just-made token to show once.
@@ -66,7 +82,7 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
   // Reconnects after a dropped connection join quietly.
   const announced = useRef(!announce);
   const leaving = useRef<(() => void) | null>(null); // resolves leave() once the server confirms
-  const outbox = useRef(new Map<string, Message>()); // tempId -> our unconfirmed message
+  const outbox = useRef(new Map<string, Message>()); // tempId -> our unconfirmed message (with its orbit)
   const lastSeq = useRef(0);
   // This device's Web Push subscription for the room, re-sent on every (re)join so the
   // server knows which connection belongs to which device.
@@ -84,6 +100,10 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
     }
     return false;
   }, []);
+
+  /** An orbit's newest message moved on (for unread dots). */
+  const bumpOrbit = (id: string, seq: number) =>
+    setOrbits((list) => list.map((o) => (o.id === id && seq > o.lastSeq ? { ...o, lastSeq: seq } : o)));
 
   const addSystem = (text: string) =>
     setSystem((s) => [...s.slice(-49), { id: uid(8), afterSeq: lastSeq.current, text, at: Date.now() }]);
@@ -103,7 +123,7 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
       joined.current = false;
 
       sock.onopen = () => {
-        sock.send(JSON.stringify({ type: "join", room, name, password, clientId: clientId(), announce: !announced.current }));
+        sock.send(JSON.stringify({ type: "join", room, name, password, clientId: clientId(), announce: !announced.current, channel: channelRef.current }));
         pinger = setInterval(() => sock.readyState === WebSocket.OPEN && sock.send('{"type":"ping"}'), 25_000);
       };
 
@@ -125,17 +145,23 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
             setJoinError(null);
             setStatus("open");
             const server: Message[] = msg.messages;
-            lastSeq.current = server.at(-1)?.seq ?? 0;
+            const list: Orbit[] = msg.channels ?? [];
+            setOrbits(list);
+            const shown: string = msg.channel ?? MAIN;
+            if (shown !== channelRef.current) onEventRef.current({ type: "orbit_view", channel: shown });
+            setChannel(shown);
+            setSwitching(false);
+            lastSeq.current = Math.max(server.at(-1)?.seq ?? 0, ...list.map((o) => o.lastSeq));
             // Anything we sent that the server already has is done; the rest is resent in order.
             const known = new Set(server.filter((m) => m.authorId === msg.you.authorId).map((m) => m.tempId));
             for (const id of known) if (id) outbox.current.delete(id);
-            setMessages(ordered([...server, ...outbox.current.values()]));
+            setMessages(ordered([...server, ...[...outbox.current.values()].filter((m) => (m.channel ?? MAIN) === shown)]));
             if (pendingUnsub.current) { sock.send(JSON.stringify({ type: "push_unsubscribe", endpoint: pendingUnsub.current })); pendingUnsub.current = null; }
             if (pushSub.current) sock.send(JSON.stringify({ type: "push_subscribe", subscription: pushSub.current, looking: looking() }));
             // Still sharing after a dropped connection: tell the room again (quietly).
             if (sharing.current) sock.send(JSON.stringify({ type: "share_start", resume: true }));
             for (const m of outbox.current.values()) {
-              if (!m.failed) sock.send(JSON.stringify({ type: "send", tempId: m.tempId, kind: m.kind, text: m.text, src: m.src, lang: m.lang, translateTo: m.sentLang }));
+              if (!m.failed) sock.send(JSON.stringify({ type: "send", tempId: m.tempId, kind: m.kind, text: m.text, src: m.src, lang: m.lang, translateTo: m.sentLang, channel: m.channel ?? MAIN }));
             }
             break;
           }
@@ -144,8 +170,42 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
             lastSeq.current = Math.max(lastSeq.current, m.seq);
             const mine = m.authorId === meRef.current?.authorId;
             if (mine && m.tempId) outbox.current.delete(m.tempId);
+            const where = m.channel ?? MAIN;
+            bumpOrbit(where, m.seq);
+            // Our own message from another tab, posted in an orbit this tab isn't showing.
+            if (where !== channelRef.current) {
+              if (mine && m.tempId) setMessages((list) => list.filter((x) => !(x.tempId === m.tempId && x.pending)));
+              break;
+            }
             setMessages((list) => ordered([...list.filter((x) => x.id !== m.id && !(mine && m.tempId && x.tempId === m.tempId && x.pending)), m]));
             if (!mine) onEventRef.current({ type: "message", message: m });
+            break;
+          }
+          case "orbit_activity": {
+            lastSeq.current = Math.max(lastSeq.current, msg.seq);
+            bumpOrbit(msg.channel, msg.seq);
+            if (msg.message?.authorId !== meRef.current?.authorId) onEventRef.current({ type: "activity", channel: msg.channel, message: msg.message });
+            break;
+          }
+          case "orbit_messages": {
+            // The orbit this tab shows now: its history, then our unsent messages for it.
+            const server: Message[] = msg.messages;
+            const known = new Set(server.filter((m) => m.authorId === meRef.current?.authorId).map((m) => m.tempId));
+            for (const id of known) if (id) outbox.current.delete(id);
+            const moved = msg.channel !== channelRef.current;
+            setChannel(msg.channel);
+            setSwitching(false);
+            setMessages(ordered([...server, ...[...outbox.current.values()].filter((m) => (m.channel ?? MAIN) === msg.channel)]));
+            if (moved) onEventRef.current({ type: "orbit_view", channel: msg.channel });
+            break;
+          }
+          case "orbits": {
+            setOrbits(msg.channels ?? []);
+            const ev = msg.event;
+            if (ev) {
+              if (ev.kind === "delete") for (const [id, m] of outbox.current) if (m.channel === ev.id) outbox.current.delete(id);
+              onEventRef.current({ type: "orbit", kind: ev.kind, id: ev.id, name: ev.name, old: ev.old, by: ev.by, authorId: ev.authorId, mine: ev.authorId === meRef.current?.authorId });
+            }
             break;
           }
           case "message_updated":
@@ -203,6 +263,11 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
             if (msg.request === "push_subscribe") pushSub.current = null;
             if (msg.request === "rtc") break; // a lost set-up message; the screen-share code times out and offers a retry
             if (msg.request === "share_start") sharing.current = false;
+            if (msg.request === "view") {
+              // That orbit is gone: show main instead (the toast says why).
+              setChannel(MAIN);
+              sock.send(JSON.stringify({ type: "view", channel: MAIN }));
+            }
             if (msg.request === "join") {
               const transient = msg.code === "server_error";
               if (!transient) {
@@ -292,13 +357,13 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
     const temp: Message = {
       id: `temp-${tempId}`, seq: Number.MAX_SAFE_INTEGER, tempId, pending: true,
       authorId: me?.authorId ?? "", name: me?.name ?? name, color: me?.color ?? 0,
-      kind: out.kind, text: out.text, src: out.src, createdAt: Date.now(), reactions: [],
+      kind: out.kind, text: out.text, src: out.src, createdAt: Date.now(), reactions: [], channel: channelRef.current,
       lang: out.lang,
       sentLang: out.text && out.translateTo && out.translateTo !== out.lang ? out.translateTo : undefined,
     };
     outbox.current.set(tempId, temp);
     setMessages((list) => ordered([...list, temp]));
-    raw({ type: "send", tempId, ...out }); // if offline it goes out after reconnecting
+    raw({ type: "send", tempId, ...out, channel: channelRef.current }); // if offline it goes out after reconnecting
   }, [name, raw]);
 
   const retryFailed = useCallback((tempId: string) => {
@@ -307,7 +372,18 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
     const again = { ...m, pending: true, failed: undefined };
     outbox.current.set(tempId, again);
     setMessages((list) => ordered(list.map((x) => (x.tempId === tempId && (x.failed || x.pending) ? again : x))));
-    raw({ type: "send", tempId, kind: m.kind, text: m.text, src: m.src, lang: m.lang, translateTo: m.sentLang });
+    raw({ type: "send", tempId, kind: m.kind, text: m.text, src: m.src, lang: m.lang, translateTo: m.sentLang, channel: m.channel ?? MAIN });
+  }, [raw]);
+
+  /**
+   * Shows another orbit in this tab. Switches straight away; the server sends that orbit's
+   * messages. While offline the next join opens it.
+   */
+  const viewOrbit = useCallback((id: string) => {
+    if (id === channelRef.current) return;
+    setChannel(id);
+    setMessages(ordered([...outbox.current.values()].filter((m) => (m.channel ?? MAIN) === id)));
+    setSwitching(raw({ type: "view", channel: id }));
   }, [raw]);
 
   const discardFailed = useCallback((tempId: string) => {
@@ -318,13 +394,16 @@ export function useChat({ room, name, password, announce, onEvent }: Options) {
   const offline = () => onEventRef.current({ type: "error", message: "You're offline. Try again when reconnected." });
 
   return {
-    status, joinError, me, members, messages, system, background, agentTokenSetAt, newAgentToken,
+    status, joinError, me, members, messages, system, orbits, channel, switching, viewOrbit, background, agentTokenSetAt, newAgentToken,
     connId, shares, iceServers, rtcHandler,
     send, retryFailed, discardFailed, leave,
     edit: (id: string, text: string) => raw({ type: "edit", id, text }) || offline(),
     remove: (id: string) => raw({ type: "delete", id }) || offline(),
     react: (id: string, emoji: string) => raw({ type: "react", id, emoji }) || offline(),
     translate: (id: string, to: string) => raw({ type: "translate", id, to }) || offline(),
+    createOrbit: (orbitName: string) => raw({ type: "create_orbit", name: orbitName }) || offline(),
+    renameOrbit: (id: string, orbitName: string) => raw({ type: "rename_orbit", id, name: orbitName }) || offline(),
+    deleteOrbit: (id: string) => raw({ type: "delete_orbit", id }) || offline(),
     deleteRoom: () => raw({ type: "delete_room" }) || offline(),
     setBackground: (src: string | null) => raw({ type: "set_background", src }) || offline(),
     createAgentToken: () => raw({ type: "create_agent_token" }) || offline(),

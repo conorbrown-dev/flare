@@ -5,10 +5,10 @@ import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "..
 import { prepareImage } from "../lib/media";
 import {
   notificationsWanted, pushWanted, rememberRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
-  setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted,
+  setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted, seenOrbits, saveSeenOrbits,
 } from "../lib/storage";
 import { playMessageSound, primeSound } from "../lib/sound";
-import type { Message } from "../lib/types";
+import type { Message, Orbit } from "../lib/types";
 import { useChat, type ChatEvent } from "../lib/useChat";
 import { useScreenShare } from "../lib/useScreenShare";
 import { ScreenShareView } from "./ScreenShareView";
@@ -21,6 +21,8 @@ type Toast = { id: string; text: string; tone?: "error" };
 
 type Props = {
   room: string;
+  /** The orbit (topic channel) in the address, if any. */
+  orbit?: string;
   name: string;
   password: string | null;
   /** True when they got here by pressing the join button (others see "X joined"). */
@@ -45,12 +47,22 @@ function preview(m: Message) {
   return m.text ?? "";
 }
 
-export function ChatScreen({ room, name, password, announce, onJoinError, onDeleted, onBackground }: Props) {
+const MAIN = "main";
+const ORBIT_NAME_MAX = 32;
+const orbitPath = (room: string, id: string) => (id === MAIN ? `/${room}` : `/${room}/${id}`);
+
+export function ChatScreen({ room, orbit, name, password, announce, onJoinError, onDeleted, onBackground }: Props) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [unread, setUnread] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
-  const [sheet, setSheet] = useState<null | "members" | "menu" | "delete-room" | "background" | "language" | "agent-token" | { reactTo: string } | { confirmDelete: Message } | { image: string }>(null);
+  const [sheet, setSheet] = useState<null | "members" | "menu" | "delete-room" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
+  const [orbitDraft, setOrbitDraft] = useState("");
+  // Orbits: what this tab shows and the room's list, kept in refs for the event handler below.
+  const orbitsRef = useRef<Orbit[]>([]);
+  const channelRef = useRef(orbit || MAIN);
+  const startedHere = useRef(0); // when this tab last asked to start an orbit
+  const orbitLabel = (id: string) => orbitsRef.current.find((o) => o.id === id)?.name ?? id;
   const [notifyOn, setNotifyOn] = useState(() => notificationsWanted() && notificationPermission() === "granted");
   // Offer notifications once, in the chat, to people who haven't decided yet.
   const [offerNotify, setOfferNotify] = useState(() => {
@@ -101,12 +113,27 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
 
   const onEvent = useCallback((e: ChatEvent) => {
     const away = document.visibilityState !== "visible" || !document.hasFocus();
-    if (e.type === "message") {
+    if (e.type === "message" || e.type === "activity") {
+      // A message in the orbit on screen, or a short note about one in another orbit.
+      const where = e.type === "activity" ? e.channel : e.message.channel ?? channelRef.current;
       if (away) setUnread((n) => n + 1);
       // With lock-screen notifications on, the server's push shows this one (once).
       if (!pushOnRef.current) {
         const chimed = away && soundOnRef.current && playMessageSound();
-        notify(`${e.message.name} · #${room}`, preview(e.message), `room-${room}`, chimed);
+        const title = where === MAIN ? `${e.message.name} · #${room}` : `${e.message.name} · #${room} › ${orbitLabel(where)}`;
+        const body = preview(e.message as Message);
+        notify(title, body, where === MAIN ? `room-${room}` : `room-${room}-${where}`, chimed, orbitPath(room, where));
+      }
+    } else if (e.type === "orbit") {
+      if (e.mine) {
+        // You just started it in this tab: go there (your other tabs stay where they are).
+        if (e.kind === "create" && Date.now() - startedHere.current < 15_000) { startedHere.current = 0; viewRef.current?.(e.id); }
+      } else if (e.kind === "create") {
+        toast(`${e.by} started the orbit ${e.name}`);
+      } else if (e.kind === "rename") {
+        toast(`${e.by} renamed ${e.old ?? "an orbit"} to ${e.name}`);
+      } else {
+        toast(channelRef.current === e.id ? `${e.by} deleted the orbit ${e.name}. You're back in ${orbitLabel(MAIN)}.` : `${e.by} deleted the orbit ${e.name}`);
       }
     } else if (e.type === "leave") {
       toast(`${e.member.name} left the room`);
@@ -128,7 +155,37 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
     }
   }, [room, toast]);
 
-  const chat = useChat({ room, name, password, announce, onEvent });
+  const chat = useChat({ room, name, password, announce, channel: orbit, onEvent });
+  orbitsRef.current = chat.orbits;
+  channelRef.current = chat.channel;
+  const viewRef = useRef(chat.viewOrbit);
+  viewRef.current = chat.viewOrbit;
+  const current = chat.orbits.find((o) => o.id === chat.channel);
+  const currentName = current?.name ?? (chat.channel === MAIN ? MAIN : chat.channel);
+  const canManage = (o: Orbit) => !!chat.me && (chat.me.isOwner || (o.id !== MAIN && o.createdBy === chat.me.authorId));
+
+  // The address follows the orbit on screen, so links and reloads open it.
+  useEffect(() => {
+    const want = orbitPath(room, chat.channel);
+    if (location.pathname !== want) history.replaceState(null, "", want);
+  }, [room, chat.channel]);
+
+  // Unread dots: the newest message seen in each orbit, kept on this device. An orbit this
+  // device hasn't seen before starts as read; the one on screen is always read.
+  const [seen, setSeen] = useState<Record<string, number>>(() => seenOrbits(room));
+  useEffect(() => {
+    if (chat.status !== "open") return;
+    setSeen((prev) => {
+      let next = prev;
+      for (const o of chat.orbits) {
+        if (prev[o.id] === undefined || (o.id === chat.channel && prev[o.id] < o.lastSeq)) next = { ...next, [o.id]: o.lastSeq };
+      }
+      for (const id of Object.keys(next)) if (!chat.orbits.some((o) => o.id === id)) { const { [id]: _, ...rest } = next; next = rest; }
+      if (next !== prev) saveSeenOrbits(room, next);
+      return next;
+    });
+  }, [chat.orbits, chat.channel, chat.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  const unseen = (o: Orbit) => o.id !== chat.channel && o.lastSeq > (seen[o.id] ?? o.lastSeq);
   myIdRef.current = chat.me?.authorId ?? null;
   const screen = useScreenShare(chat, useCallback((m: string) => toast(m, "error"), [toast]));
   const otherShares = chat.shares.filter((s) => s.connId !== chat.connId);
@@ -217,6 +274,14 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
     const el = list.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
   };
+  // Another orbit on screen: start at its newest message, with nothing counted as new.
+  useLayoutEffect(() => {
+    atBottom.current = true;
+    lastCount.current = 0;
+    setNewBelow(0);
+    setSelected(null);
+    setEditing(null);
+  }, [chat.channel]);
   useLayoutEffect(() => {
     const added = messages.length - lastCount.current;
     lastCount.current = messages.length;
@@ -374,7 +439,7 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
     try {
       if (navigator.share) return await navigator.share({ title: `#${room}`, url });
       await navigator.clipboard.writeText(url);
-      toast("Room link copied");
+      toast(chat.channel === MAIN ? "Room link copied" : `Link to ${currentName} copied`);
     } catch { /* share sheet dismissed */ }
   }
 
@@ -383,7 +448,9 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
     `curl -X POST ${location.origin}/api/rooms/${room}/messages \\`,
     `  -H "Authorization: Bearer $FLARE_TOKEN" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '{"name": "Claude", "title": "Ready for review", "text": "The PR is ready for you to check."}'`,
+    chat.channel === MAIN
+      ? `  -d '{"name": "Claude", "title": "Ready for review", "text": "The PR is ready for you to check."}'`
+      : `  -d '{"name": "Claude", "orbit": "${chat.channel}", "title": "Ready for review", "text": "The PR is ready for you to check."}'`,
   ].join("\n");
 
   async function copyAgentToken() {
@@ -418,6 +485,7 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
         <div className="flex-1 min-w-0">
           <h1 className="text-[15px] font-semibold truncate">
             <span className="text-primary">#</span>{room}
+            {chat.channel !== MAIN && <span className="text-dim font-normal"> › {currentName}</span>}
           </h1>
           <p className="text-[12px] text-dim truncate">
             {status === "open" ? `${members.length} here${chat.me ? ` · you're ` : ""}` : status === "reconnecting" ? "Reconnecting…" : "Connecting…"}
@@ -446,6 +514,29 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
           <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="12" cy="19" r="1.8" /></svg>
         </button>
       </header>
+
+      {/* Orbits: the room's topic channels */}
+      <nav className="flex-none flex items-center gap-1.5 px-2 h-10 border-b border-line bg-panel/80 overflow-x-auto overscroll-x-contain" aria-label="Orbits">
+        {(chat.orbits.length ? chat.orbits : [{ id: MAIN, name: MAIN } as Orbit]).map((o) => {
+          const on = o.id === chat.channel;
+          const dot = unseen(o);
+          return (
+            <button
+              key={o.id}
+              className={`chip flex-none max-w-[12rem] truncate !flex items-center gap-1.5 ${on ? "on" : ""} ${dot ? "!text-text" : ""}`}
+              aria-current={on ? "page" : undefined}
+              aria-label={`${o.name}${dot ? ", new messages" : ""}`}
+              onClick={() => chat.viewOrbit(o.id)}
+            >
+              <span className="truncate">{o.name}</span>
+              {dot && <span className="w-1.5 h-1.5 flex-none bg-primary" aria-hidden="true" />}
+            </button>
+          );
+        })}
+        {status === "open" && (
+          <button className="chip flex-none !border-dashed" onClick={() => { setOrbitDraft(""); setSheet("new-orbit"); }} aria-label="Start a new orbit">+ Orbit</button>
+        )}
+      </nav>
 
       {notifyOn && canPush && !pushOn && !pushOfferDismissed && status === "open" && (
         <div className="flex-none flex items-center gap-2 px-3 py-2 text-[13px] bg-panel/90 border-b border-line" role="region" aria-label="Lock-screen notifications">
@@ -494,7 +585,7 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
       )}
 
       {/* Toasts */}
-      <div className="absolute left-0 right-0 top-[calc(3.5rem+env(safe-area-inset-top)+0.5rem)] z-30 flex flex-col items-center gap-1.5 px-3 pointer-events-none" aria-live="polite">
+      <div className="absolute left-0 right-0 top-[calc(6rem+env(safe-area-inset-top)+0.5rem)] z-30 flex flex-col items-center gap-1.5 px-3 pointer-events-none" aria-live="polite">
         {toasts.map((t) => (
           <div key={t.id} className={`toast-in max-w-md w-fit px-3 py-2 text-[13px] bg-panel-2 border shadow-lg ${t.tone === "error" ? "border-primary text-text" : "border-line"}`}>
             {t.text}
@@ -516,9 +607,13 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
         {messages.length === 0 && status === "open" && (
           <div className="h-full grid place-items-center p-8 text-center">
             <div className="space-y-2 max-w-xs">
-              <p className="text-primary text-[13px] uppercase tracking-[0.12em]">#{room}</p>
-              <p className="text-dim text-sm">No messages yet. Say hello, paste an image, or share the link so others can join.</p>
-              <button className="btn" onClick={shareLink}>Share room link</button>
+              <p className="text-primary text-[13px] uppercase tracking-[0.12em]">#{room}{chat.channel !== MAIN && ` › ${currentName}`}</p>
+              <p className="text-dim text-sm">
+                {chat.switching ? "Loading…" : chat.channel === MAIN
+                  ? "No messages yet. Say hello, paste an image, or share the link so others can join."
+                  : `Nothing in ${currentName} yet. Start the conversation here.`}
+              </p>
+              {!chat.switching && <button className="btn" onClick={shareLink}>{chat.channel === MAIN ? "Share room link" : "Share this orbit's link"}</button>}
             </div>
           </div>
         )}
@@ -559,7 +654,10 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
             {members.map((m) => (
               <li key={m.authorId} className="row !cursor-default !items-center" style={{ borderLeftColor: colorFor(m.color) }}>
                 <span className="w-3 h-3 flex-none" style={{ background: colorFor(m.color) }} />
-                <span className="grow font-semibold" style={{ color: colorFor(m.color) }}>{m.name}</span>
+                <span className="grow min-w-0 flex flex-col">
+                  <span className="font-semibold truncate" style={{ color: colorFor(m.color) }}>{m.name}</span>
+                  {chat.orbits.length > 1 && m.channel && <span className="text-[12px] text-dim truncate">in {orbitLabel(m.channel)}</span>}
+                </span>
                 {m.authorId === me?.authorId && <span className="tag">you</span>}
               </li>
             ))}
@@ -570,7 +668,10 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
       {sheet === "menu" && (
         <Sheet title={`#${room}`} onClose={() => setSheet(null)}>
           <div className="flex flex-col gap-2">
-            <button className="btn text-left !py-3" onClick={shareLink}>Share room link</button>
+            <button className="btn text-left !py-3" onClick={shareLink}>{chat.channel === MAIN ? "Share room link" : "Share this orbit's link"}</button>
+            <button className="btn text-left !py-3" onClick={() => setSheet("orbits")}>
+              Orbits… <span className="text-dim text-[12px] ml-1">{chat.orbits.length || 1}</span>
+            </button>
             <button className="btn text-left !py-3" onClick={toggleScreenShare}>
               {screen.sharing ? "Stop sharing your screen" : "Share your screen"}
               {!screen.supported && <span className="text-dim text-[12px] ml-1">computer only</span>}
@@ -699,7 +800,7 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
                 <div>
                   <span className="field-label">How the agent posts</span>
                   <pre className="mt-1 p-2 bg-panel border border-line text-[11.5px] leading-snug whitespace-pre-wrap break-all select-all">{agentCurl}</pre>
-                  <p className="text-[12px] text-dim mt-1">JSON fields: text, and optionally title, link and name (who it's from).</p>
+                  <p className="text-[12px] text-dim mt-1">JSON fields: text, and optionally title, link, name (who it's from) and orbit (which orbit to post in, by the name in its address; main if left out).</p>
                 </div>
               </>
             ) : (
@@ -719,6 +820,94 @@ export function ChatScreen({ room, name, password, announce, onJoinError, onDele
             </div>
             {chat.agentTokenSetAt && <p className="text-[12px] text-dim">Making a new token stops the old one from working at once.</p>}
           </div>
+        </Sheet>
+      )}
+
+      {sheet === "new-orbit" && (
+        <Sheet
+          title="New orbit"
+          onClose={() => setSheet(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setSheet(null)}>Cancel</button>
+              <button className="btn primary" form="new-orbit" disabled={!orbitDraft.trim()}>Start orbit</button>
+            </>
+          }
+        >
+          <form
+            id="new-orbit"
+            className="form !overflow-visible"
+            onSubmit={(e) => { e.preventDefault(); if (orbitDraft.trim()) { startedHere.current = Date.now(); chat.createOrbit(orbitDraft.trim()); setSheet(null); } }}
+          >
+            <label className="field">
+              <span className="field-label">Name</span>
+              <input className="input !text-base" autoFocus maxLength={ORBIT_NAME_MAX} value={orbitDraft} onChange={(e) => setOrbitDraft(e.target.value)} placeholder="game night, recipes, builds…" />
+              <span className="field-msg">An orbit is a topic inside #{room}. Everyone in the room can see it, post in it and start their own.</span>
+            </label>
+          </form>
+        </Sheet>
+      )}
+
+      {sheet === "orbits" && (
+        <Sheet title={`Orbits in #${room}`} onClose={() => setSheet(null)}>
+          <ul className="overflow-y-auto -mx-1">
+            {chat.orbits.map((o) => (
+              <li key={o.id} className="row !cursor-default !items-center gap-2">
+                <button className="grow min-w-0 text-left flex flex-col bg-transparent border-0 p-0 text-inherit cursor-pointer" onClick={() => { chat.viewOrbit(o.id); setSheet(null); }}>
+                  <span className={`truncate ${o.id === chat.channel ? "text-primary" : ""}`}>{o.name}</span>
+                  <span className="text-[12px] text-dim truncate">/{room}{o.id === MAIN ? "" : `/${o.id}`}</span>
+                </button>
+                {canManage(o) && <button className="chip flex-none" onClick={() => { setOrbitDraft(o.name); setSheet({ renameOrbit: o }); }}>Rename</button>}
+                {canManage(o) && o.id !== MAIN && <button className="chip flex-none !text-primary" onClick={() => setSheet({ deleteOrbit: o })}>Delete</button>}
+              </li>
+            ))}
+          </ul>
+          <button className="btn primary !py-3 mt-3 w-full" onClick={() => { setOrbitDraft(""); setSheet("new-orbit"); }}>Start a new orbit</button>
+          <p className="text-[12px] text-dim mt-3">
+            Anyone here can start an orbit. Whoever started one can rename or delete it, and the room's owner can rename or delete any of them. The main orbit can't be deleted.
+          </p>
+        </Sheet>
+      )}
+
+      {sheet && typeof sheet === "object" && "renameOrbit" in sheet && (
+        <Sheet
+          title={`Rename ${sheet.renameOrbit.name}`}
+          onClose={() => setSheet("orbits")}
+          footer={
+            <>
+              <button className="btn" onClick={() => setSheet("orbits")}>Cancel</button>
+              <button className="btn primary" form="rename-orbit" disabled={!orbitDraft.trim()}>Rename</button>
+            </>
+          }
+        >
+          <form
+            id="rename-orbit"
+            className="form !overflow-visible"
+            onSubmit={(e) => { e.preventDefault(); if (orbitDraft.trim()) { chat.renameOrbit(sheet.renameOrbit.id, orbitDraft.trim()); setSheet("orbits"); } }}
+          >
+            <label className="field">
+              <span className="field-label">New name</span>
+              <input className="input !text-base" autoFocus maxLength={ORBIT_NAME_MAX} value={orbitDraft} onChange={(e) => setOrbitDraft(e.target.value)} />
+              <span className="field-msg">Its link stays the same, so saved links keep working.</span>
+            </label>
+          </form>
+        </Sheet>
+      )}
+
+      {sheet && typeof sheet === "object" && "deleteOrbit" in sheet && (
+        <Sheet
+          title={`Delete ${sheet.deleteOrbit.name}?`}
+          onClose={() => setSheet("orbits")}
+          footer={
+            <>
+              <button className="btn" onClick={() => setSheet("orbits")}>Cancel</button>
+              <button className="btn primary" onClick={() => { chat.deleteOrbit(sheet.deleteOrbit.id); setSheet(null); }}>Delete orbit</button>
+            </>
+          }
+        >
+          <p className="text-sm leading-relaxed">
+            Its messages will be gone for everyone, and anyone looking at it moves back to {orbitLabel(MAIN)}.
+          </p>
         </Sheet>
       )}
 

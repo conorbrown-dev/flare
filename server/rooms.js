@@ -13,7 +13,9 @@ export const LIMITS = {
   imageBytes: 3_500_000, // base64 characters of a data URL (~2.6 MB binary)
   backgroundBytes: 3_500_000, // same limit for a room's custom background
   roomImageBytes: 60_000_000, // all images kept in one room's history
-  history: 500, // messages kept per room
+  history: 500, // messages kept per orbit
+  channels: 20, // orbits per room, "main" included
+  channelName: 32,
   reactionsPerMessage: 20,
   translationsPerMessage: 8, // cached languages kept per message
   colors: 7, // rainbow: red, orange, yellow, green, blue, indigo, violet
@@ -33,6 +35,27 @@ export const GIF_HOSTS = [
 
 const DATA_IMAGE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*$/;
 const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+
+/** Every room has this orbit. It holds the room's messages from before orbits existed. */
+export const DEFAULT_CHANNEL = "main";
+const CHANNEL_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** An orbit's address part (/room/<id>), made from its first name: "Game night!" -> "game-night". */
+export function channelSlug(raw) {
+  return String(raw ?? "").trim().toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, "-").replace(/[^a-z0-9_-]/g, "").replace(/-{2,}/g, "-").replace(/^[-_]+|[-_]+$/g, "").slice(0, 32);
+}
+
+export function normalizeChannelId(raw) {
+  const id = String(raw ?? "").trim().toLowerCase();
+  return CHANNEL_ID.test(id) ? id : null;
+}
+
+function cleanChannelName(raw) {
+  const name = String(raw ?? "").trim().replace(/\s+/g, " ");
+  if (!name || name.length > LIMITS.channelName) throw new ChatError("invalid", `Orbit names are 1-${LIMITS.channelName} characters.`);
+  return name;
+}
 
 export function normalizeRoomName(raw) {
   const name = String(raw ?? "").trim().toLowerCase();
@@ -93,6 +116,22 @@ class Room {
     this.agentToken = saved?.agentToken ?? null; // { hash, createdAt }: lets an agent post here; set by the owner
     this.pushSubs = saved?.pushSubs ?? new Map(); // endpoint -> { endpoint, p256dh, auth, authorId, createdAt }: Web Push devices
     this.shares = new Map(); // connId -> { connId, authorId, name, color, startedAt }: screens being shared right now (memory only)
+    // Orbits: topic channels inside the room, in the order they were made. "main" always exists.
+    this.channels = new Map((saved?.channels ?? []).map((c) => [c.id, c]));
+    if (!this.channels.has(DEFAULT_CHANNEL)) {
+      this.channels = new Map([[DEFAULT_CHANNEL, { id: DEFAULT_CHANNEL, name: DEFAULT_CHANNEL, createdBy: this.ownerId, createdAt: this.createdAt }], ...this.channels]);
+    }
+  }
+
+  /** The orbit list everyone sees, with each orbit's newest message number (for unread dots). */
+  publicChannels() {
+    const lastSeq = new Map();
+    for (const m of this.messages) lastSeq.set(m.channel, m.seq);
+    return [...this.channels.values()].map((c) => ({ id: c.id, name: c.name, createdBy: c.createdBy, createdAt: c.createdAt, lastSeq: lastSeq.get(c.id) ?? 0 }));
+  }
+
+  channelMessages(id) {
+    return this.messages.filter((m) => m.channel === id);
   }
 
   get hasPassword() { return this.password !== null; }
@@ -127,10 +166,17 @@ class Room {
   /** Adds a message; returns any old messages trimmed to stay within the history limits. */
   add(message) {
     message.seq = ++this.seq;
+    message.channel ??= DEFAULT_CHANNEL;
     this.messages.push(message);
     this.imageBytes += message.kind === "image" ? message.src.length : 0;
     const trimmed = [];
-    while (this.messages.length > LIMITS.history || this.imageBytes > LIMITS.roomImageBytes) {
+    // Each orbit keeps its own latest messages, so a busy orbit never pushes out a quiet one's.
+    const inOrbit = this.messages.filter((m) => m.channel === message.channel);
+    for (const old of inOrbit.slice(0, Math.max(0, inOrbit.length - LIMITS.history))) {
+      trimmed.push(old);
+      this.remove(old);
+    }
+    while (this.imageBytes > LIMITS.roomImageBytes) {
       trimmed.push(this.messages[0]);
       this.remove(this.messages[0]);
     }
@@ -147,7 +193,7 @@ class Room {
 }
 
 function publicMember(m) {
-  return { authorId: m.authorId, name: m.name, color: m.color };
+  return { authorId: m.authorId, name: m.name, color: m.color, channel: m.channel };
 }
 
 export function publicMessage(msg) {
@@ -170,6 +216,7 @@ export function publicMessage(msg) {
     translationFailed: msg.translationFailed || undefined,
     bot: msg.bot || undefined, // posted through the notification endpoint, not by a person
     preview: msg.preview ?? undefined, // link preview card (title, description, image) for the first link
+    channel: msg.channel ?? DEFAULT_CHANNEL, // the orbit it was posted in
     reactions: [...msg.reactions].map(([emoji, users]) => ({
       emoji,
       users: [...users].map(([authorId, name]) => ({ authorId, name })),
@@ -209,7 +256,7 @@ export class RoomStore {
    * (optional) and makes this browser the owner. Joining an existing room with
    * a password requires the right password.
    */
-  join(conn, { room: rawRoom, name: rawName, password, clientId }) {
+  join(conn, { room: rawRoom, name: rawName, password, clientId, channel: rawChannel }) {
     const roomName = normalizeRoomName(rawRoom);
     if (!roomName) throw new ChatError("invalid", "Room names use letters, numbers, - and _ (max 40).");
     const name = String(rawName ?? "").trim().replace(/\s+/g, " ");
@@ -241,7 +288,9 @@ export class RoomStore {
     const wasConnected = room.isConnected(authorId);
     const [color, newColor] = room.pickColor(authorId);
     if (newColor) this.db?.saveColors(room);
-    const member = { authorId, name, color };
+    // Open the orbit they asked for, or main if it's gone (or they didn't ask).
+    const wanted = normalizeChannelId(rawChannel);
+    const member = { authorId, name, color, channel: wanted && room.channels.has(wanted) ? wanted : DEFAULT_CHANNEL };
     room.connections.set(conn, member);
     room.lastActivity = Date.now();
     return { room, member, created, firstConnection: !wasConnected };
@@ -256,7 +305,18 @@ export class RoomStore {
     return room.isConnected(member.authorId) ? null : member;
   }
 
-  post(room, member, { tempId, kind, text, src, lang, translateTo }) {
+  /** A message this person sent before a dropped connection that already arrived (so a resend isn't posted twice). */
+  alreadyPosted(room, member, tempId) {
+    if (typeof tempId !== "string" || !tempId) return null;
+    const id = tempId.slice(0, 64);
+    return room.messages.find((m) => m.tempId === id && m.authorId === member.authorId) ?? null;
+  }
+
+  post(room, member, { tempId, kind, text, src, lang, translateTo, channel: rawChannel }) {
+    // Messages go to the orbit they were written in (it may differ from the one on screen
+    // when a message waited to be resent); older clients that send none post to the one on screen.
+    const channel = rawChannel == null ? member.channel ?? DEFAULT_CHANNEL : normalizeChannelId(rawChannel);
+    if (!channel || !room.channels.has(channel)) throw new ChatError("not_found", "That orbit no longer exists.");
     text = typeof text === "string" ? text.trim() : "";
     if (text.length > LIMITS.text) throw new ChatError("too_large", `Messages are limited to ${LIMITS.text} characters.`);
     if (kind === "text") {
@@ -285,6 +345,7 @@ export class RoomStore {
       lang: isLanguage(lang) ? lang : null,
       sentLang: null,
       translations: {}, // lang -> translated text
+      channel,
     };
     // Ask for a translation only when there's text, a known source language, and a different target.
     if (text && message.lang && isLanguage(translateTo) && translateTo !== message.lang) message.sentLang = translateTo;
@@ -297,7 +358,8 @@ export class RoomStore {
    * Posts a message from the notification endpoint (a script or assistant with
    * the room's token). It's marked as a bot message and can't be edited by anyone.
    */
-  postNotification(room, { name, text }) {
+  postNotification(room, { name, text, channel = DEFAULT_CHANNEL }) {
+    if (!room.channels.has(channel)) throw new ChatError("not_found", `There's no orbit called ${channel} in this room.`);
     const authorId = `bot-${authorIdFor(`notifier:${name.toLowerCase()}`)}`;
     const [color, newColor] = room.pickColor(authorId);
     if (newColor) this.db?.saveColors(room);
@@ -314,6 +376,7 @@ export class RoomStore {
       sentLang: null,
       translations: {},
       bot: true,
+      channel,
     };
     const trimmed = room.add(message);
     this.db?.addMessage(room, message, trimmed);
@@ -454,6 +517,64 @@ export class RoomStore {
     if (!room.pushSubs.delete(endpoint)) return false;
     this.db?.deletePushSub(room, endpoint);
     return true;
+  }
+
+  /** Moves one of the member's connections to another orbit (what they see and get messages from). */
+  view(room, conn, rawChannel) {
+    const member = room.connections.get(conn);
+    const id = normalizeChannelId(rawChannel);
+    if (!member) throw new ChatError("invalid", "Join a room first.");
+    if (!id || !room.channels.has(id)) throw new ChatError("not_found", "That orbit no longer exists.");
+    member.channel = id;
+    return id;
+  }
+
+  /** Anyone in the room can start an orbit. Its address comes from the name and never changes. */
+  createChannel(room, member, { name: rawName }) {
+    const name = cleanChannelName(rawName);
+    const id = channelSlug(name);
+    if (!id) throw new ChatError("invalid", "Use at least one letter or number in the orbit's name.");
+    if (room.channels.has(id)) throw new ChatError("invalid", `There's already an orbit called ${room.channels.get(id).name}.`);
+    if (room.channels.size >= LIMITS.channels) throw new ChatError("invalid", `A room can have up to ${LIMITS.channels} orbits.`);
+    const channel = { id, name, createdBy: member.authorId, createdAt: Date.now() };
+    room.channels.set(id, channel);
+    room.lastActivity = Date.now();
+    this.db?.saveChannel(room, channel);
+    return channel;
+  }
+
+  /** Who may rename or delete an orbit: whoever started it, and the room's owner. */
+  canManageChannel(room, member, channel) {
+    if (room.ownerId === member.authorId) return true;
+    return channel.id !== DEFAULT_CHANNEL && channel.createdBy === member.authorId;
+  }
+
+  renameChannel(room, member, { id, name: rawName }) {
+    const channel = room.channels.get(normalizeChannelId(id) ?? "");
+    if (!channel) throw new ChatError("not_found", "That orbit no longer exists.");
+    if (!this.canManageChannel(room, member, channel)) throw new ChatError("forbidden", "Only whoever started this orbit, or the room's owner, can rename it.");
+    const name = cleanChannelName(rawName);
+    const old = channel.name;
+    channel.name = name;
+    room.lastActivity = Date.now();
+    this.db?.saveChannel(room, channel);
+    return { channel, old };
+  }
+
+  /** Deletes an orbit and its messages. Main can't be deleted. */
+  deleteChannel(room, member, { id }) {
+    const channel = room.channels.get(normalizeChannelId(id) ?? "");
+    if (!channel) throw new ChatError("not_found", "That orbit no longer exists.");
+    if (channel.id === DEFAULT_CHANNEL) throw new ChatError("forbidden", "The main orbit can't be deleted.");
+    if (!this.canManageChannel(room, member, channel)) throw new ChatError("forbidden", "Only whoever started this orbit, or the room's owner, can delete it.");
+    room.channels.delete(channel.id);
+    for (const m of room.channelMessages(channel.id)) room.remove(m);
+    room.lastActivity = Date.now();
+    this.db?.deleteChannel(room, channel.id);
+    // Anyone looking at it moves back to main.
+    const moved = [];
+    for (const [conn, m] of room.connections) if (m.channel === channel.id) { m.channel = DEFAULT_CHANNEL; moved.push(conn); }
+    return { channel, moved };
   }
 
   deleteRoom(room, member) {

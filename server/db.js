@@ -37,6 +37,16 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS messages_by_room ON messages (room, seq);
 
+  -- Orbits: topic channels inside a room (see server/rooms.js). Every room has "main".
+  CREATE TABLE IF NOT EXISTS channels (
+    room       TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
+    id         TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (room, id)
+  );
+
   -- Web Push: devices that asked for notifications from a room (see server/push.js).
   CREATE TABLE IF NOT EXISTS push_subs (
     room       TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
@@ -88,6 +98,8 @@ export class Db {
     if (!msgColumns.has("translations")) this.db.exec("ALTER TABLE messages ADD COLUMN translations TEXT NOT NULL DEFAULT '{}'");
     if (!msgColumns.has("bot")) this.db.exec("ALTER TABLE messages ADD COLUMN bot INTEGER NOT NULL DEFAULT 0");
     if (!msgColumns.has("preview")) this.db.exec("ALTER TABLE messages ADD COLUMN preview TEXT");
+    // Messages from before orbits existed all belong to the room's main orbit.
+    if (!msgColumns.has("channel")) this.db.exec("ALTER TABLE messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'main'");
     const q = (sql) => this.db.prepare(sql);
     this.q = {
       getRoom: q("SELECT * FROM rooms WHERE name = ?"),
@@ -98,10 +110,15 @@ export class Db {
       saveAgentToken: q("UPDATE rooms SET agent_token_hash = ?, agent_token_created = ? WHERE name = ?"),
       deleteRoom: q("DELETE FROM rooms WHERE name = ?"),
       getMessages: q("SELECT * FROM messages WHERE room = ? ORDER BY seq"),
-      insertMessage: q(`INSERT INTO messages (id, room, seq, temp_id, author_id, name, color, kind, text, src, created_at, edited_at, reactions, lang, sent_lang, translations, bot)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      insertMessage: q(`INSERT INTO messages (id, room, seq, temp_id, author_id, name, color, kind, text, src, created_at, edited_at, reactions, lang, sent_lang, translations, bot, channel)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       updateMessage: q("UPDATE messages SET text = ?, edited_at = ?, reactions = ?, translations = ? WHERE id = ?"),
       deleteMessage: q("DELETE FROM messages WHERE id = ?"),
+      getChannels: q("SELECT * FROM channels WHERE room = ? ORDER BY created_at"),
+      saveChannel: q(`INSERT INTO channels (room, id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)
+                      ON CONFLICT (room, id) DO UPDATE SET name = excluded.name`),
+      deleteChannel: q("DELETE FROM channels WHERE room = ? AND id = ?"),
+      deleteChannelMessages: q("DELETE FROM messages WHERE room = ? AND channel = ?"),
       staleRooms: q("SELECT name FROM rooms WHERE last_activity < ?"),
       getPushSubs: q("SELECT * FROM push_subs WHERE room = ? ORDER BY created_at"),
       savePushSub: q(`INSERT INTO push_subs (room, endpoint, p256dh, auth, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?)
@@ -135,6 +152,7 @@ export class Db {
       colors: new Map(Object.entries(JSON.parse(row.colors))),
       background: row.background ?? null,
       agentToken: row.agent_token_hash ? { hash: Buffer.from(row.agent_token_hash), createdAt: row.agent_token_created } : null,
+      channels: this.q.getChannels.all(name).map((c) => ({ id: c.id, name: c.name, createdBy: c.created_by, createdAt: c.created_at })),
       pushSubs: new Map(this.q.getPushSubs.all(name).map((s) => [s.endpoint, {
         endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth, authorId: s.author_id, createdAt: s.created_at,
       }])),
@@ -156,6 +174,7 @@ export class Db {
         translations: JSON.parse(m.translations ?? "{}"),
         bot: !!m.bot,
         preview: parsePreview(m.preview),
+        channel: m.channel ?? "main",
       })),
     };
   }
@@ -176,6 +195,20 @@ export class Db {
     this.q.saveAgentToken.run(room.agentToken?.hash ?? null, room.agentToken?.createdAt ?? null, room.name);
   }
 
+  /** Adds an orbit, or saves a new name for one. */
+  saveChannel(room, c) {
+    this.q.saveChannel.run(room.name, c.id, c.name, c.createdBy, c.createdAt);
+  }
+
+  /** Removes an orbit and every message in it. */
+  deleteChannel(room, id) {
+    this.transaction(() => {
+      this.q.deleteChannelMessages.run(room.name, id);
+      this.q.deleteChannel.run(room.name, id);
+      this.q.touchRoom.run(room.lastActivity, room.seq, room.name);
+    });
+  }
+
   savePushSub(room, sub) {
     this.q.savePushSub.run(room.name, sub.endpoint, sub.p256dh, sub.auth, sub.authorId, sub.createdAt);
   }
@@ -189,7 +222,7 @@ export class Db {
     this.transaction(() => {
       this.q.insertMessage.run(m.id, room.name, m.seq, m.tempId ?? null, m.authorId, m.name, m.color, m.kind,
         m.text ?? null, m.src ?? null, m.createdAt, m.editedAt ?? null, reactionsToJson(m.reactions),
-        m.lang ?? null, m.sentLang ?? null, JSON.stringify(m.translations ?? {}), m.bot ? 1 : 0);
+        m.lang ?? null, m.sentLang ?? null, JSON.stringify(m.translations ?? {}), m.bot ? 1 : 0, m.channel ?? "main");
       for (const old of trimmed) this.q.deleteMessage.run(old.id);
       this.q.touchRoom.run(room.lastActivity, room.seq, room.name);
     });

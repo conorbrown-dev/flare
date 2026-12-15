@@ -5,6 +5,7 @@ import { lastVisited, type RecentRoom } from "./lib/recentRooms";
 import { forgetRooms, markJoinPress, recentRooms, savedName, savedPassword, saveName, savePassword, takeJoinPress } from "./lib/storage";
 
 const ROOM_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const ORBIT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const slug = (s: string) => s.trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9_-]/g, "").replace(/^[-_]+/, "").slice(0, 40);
 
 type RoomInfo = { name: string; exists: boolean; hasPassword: boolean };
@@ -198,9 +199,12 @@ export default function App() {
 }
 
 function Screens({ onBackground }: { onBackground: (image: string | null) => void }) {
-  const raw = decodeURIComponent(location.pathname.replace(/^\/+|\/+$/g, ""));
+  // The address is /<room>, or /<room>/<orbit> for one of the room's orbits (topic channels).
+  const path = decodeURIComponent(location.pathname.replace(/^\/+|\/+$/g, ""));
+  const [raw, rawOrbit = ""] = path.split("/");
   const room = raw.toLowerCase();
-  const valid = ROOM_RE.test(room);
+  const orbit = ORBIT_RE.test(rawOrbit.toLowerCase()) ? rawOrbit.toLowerCase() : undefined;
+  const valid = ROOM_RE.test(room) && path.split("/").length <= 2;
   const [phase, setPhase] = useState<Phase>({ at: "checking" });
 
   async function check(error?: string) {
@@ -222,13 +226,14 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
 
   useEffect(() => {
     if (!valid) return;
-    if (raw !== room) history.replaceState(null, "", `/${room}`);
+    const clean = orbit && orbit !== "main" ? `/${room}/${orbit}` : `/${room}`;
+    if (path !== clean.slice(1)) history.replaceState(null, "", clean);
     document.title = `#${room}`;
     check();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!raw) return <Landing />;
-  if (!valid) return <Landing error={`"/${raw}" isn't a valid room. Use letters, numbers, - and _ (up to 40).`} />;
+  if (!valid) return <Landing error={`"/${path}" isn't a valid room. Use letters, numbers, - and _ (up to 40).`} />;
 
   switch (phase.at) {
     case "checking":
@@ -257,6 +262,7 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
       return (
         <ChatScreen
           room={room}
+          orbit={orbit}
           name={phase.name}
           password={phase.password}
           announce={phase.announce}

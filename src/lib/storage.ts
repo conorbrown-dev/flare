@@ -80,3 +80,12 @@ export const setSoundWanted = (on: boolean) => set(local, "chat.sound", on ? "1"
 // Blur images, GIFs and link previews until tapped. Off unless someone turns it on.
 export const blurMediaWanted = () => get(local, "chat.blurMedia") === "1";
 export const setBlurMediaWanted = (on: boolean) => set(local, "chat.blurMedia", on ? "1" : "0");
+
+// Orbits (topic channels): the newest message seen in each, per room, for the unread dots.
+export function seenOrbits(room: string): Record<string, number> {
+  try {
+    const v = JSON.parse(get(local, `chat.seen.${room}`) ?? "{}");
+    return v && typeof v === "object" ? v : {};
+  } catch { return {}; }
+}
+export const saveSeenOrbits = (room: string, seen: Record<string, number>) => set(local, `chat.seen.${room}`, JSON.stringify(seen));
