@@ -1,7 +1,7 @@
 // The opening screen's list of recent rooms (src/lib/recentRooms.ts, loaded with Node's type stripping).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addRecentRoom, lastVisited, MAX_RECENT_ROOMS, parseRecentRooms, removeRecentRooms } from "../src/lib/recentRooms.ts";
+import { addRecentRoom, lastVisited, MAX_RECENT_ROOMS, parseRecentRooms, removeRecentRooms, ROOM_RE, roomSlug, switcherRooms } from "../src/lib/recentRooms.ts";
 
 test("joining a room puts it at the top, once", () => {
   let list = [];
@@ -63,4 +63,25 @@ test("last visited reads like a person would say it", () => {
   assert.equal(lastVisited(now - 4 * 86_400_000, now), "4 days ago");
   assert.equal(lastVisited(now + 60_000, now), "just now"); // a clock that's a little ahead
   assert.ok(lastVisited(now - 30 * 86_400_000, now).length > 0);
+});
+
+test("the room switcher lists the room on screen first, then the others newest first", () => {
+  const list = [{ room: "work", at: 5 }, { room: "games", at: 4 }, { room: "family", at: 3 }];
+  assert.deepEqual(switcherRooms(list, "games", 9).map((r) => r.room), ["games", "work", "family"]);
+});
+
+test("the room switcher includes the room on screen even before it's been noted", () => {
+  const list = [{ room: "work", at: 5 }];
+  assert.deepEqual(switcherRooms(list, "new-room", 9), [{ room: "new-room", at: 9 }, { room: "work", at: 5 }]);
+  assert.deepEqual(switcherRooms([], "games", 1), [{ room: "games", at: 1 }]);
+});
+
+test("the room switcher ignores a room on screen that isn't a valid name", () => {
+  assert.deepEqual(switcherRooms([{ room: "work", at: 5 }], "", 9), [{ room: "work", at: 5 }]);
+});
+
+test("typed room names become addresses", () => {
+  assert.equal(roomSlug("  Friday Game Night "), "friday-game-night");
+  assert.equal(roomSlug("--Hi!"), "hi");
+  assert.ok(ROOM_RE.test(roomSlug("Work Notifications")));
 });

@@ -19,6 +19,7 @@ import { Composer, type ComposerHandle } from "./Composer";
 import { EmojiPicker } from "./EmojiPicker";
 import { MessageItem } from "./MessageItem";
 import { Sheet } from "./Sheet";
+import { RoomSidebar, RoomSwitcherSheet } from "./RoomSwitcher";
 import { plainText } from "../../shared/format.js";
 
 type Toast = { id: string; text: string; tone?: "error" };
@@ -73,7 +74,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   const [unread, setUnread] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
-  const [sheet, setSheet] = useState<null | "members" | "menu" | "color" | "theme" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
+  const [sheet, setSheet] = useState<null | "rooms" | "members" | "menu" | "color" | "theme" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
   // This room's theme color on this device (null = Flare orange). Separate from the name color above.
   const [themeColor, setThemeColor] = useState<string | null>(() => normalizeHex(savedTheme(room)));
   const pickTheme = (hex: string | null) => {
@@ -536,12 +537,26 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
         if (file) { e.preventDefault(); composer.current?.attach(file); }
       }}
     >
+      <RoomSidebar current={room} />
+
       {/* Header */}
       <header className="flex-none flex items-center gap-1 h-14 pl-3 pr-1 border-b border-line bg-panel/90 pt-[env(safe-area-inset-top)] box-content">
         <div className="flex-1 min-w-0">
-          <h1 className="text-[15px] font-semibold truncate">
-            <span className="text-primary">#</span>{room}
-            {chat.channel !== MAIN && <span className="text-dim font-normal"> › {currentName}</span>}
+          {/* The room name opens the list of your rooms, to switch between them. */}
+          <h1 className="text-[15px] font-semibold m-0">
+            <button
+              className="max-w-full bg-transparent border-0 p-0 text-inherit [font:inherit] cursor-pointer !flex items-center gap-1 text-left"
+              onClick={() => setSheet("rooms")}
+              aria-haspopup="dialog"
+              aria-label={`#${room}${chat.channel !== MAIN ? ` › ${currentName}` : ""}. Switch rooms`}
+              title="Switch rooms"
+            >
+              <span className="truncate">
+                <span className="text-primary">#</span>{room}
+                {chat.channel !== MAIN && <span className="text-dim font-normal"> › {currentName}</span>}
+              </span>
+              <svg className="flex-none text-dim" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" /></svg>
+            </button>
           </h1>
           <p className="text-[12px] text-dim truncate">
             {status === "open" ? `${members.length} here${chat.me ? ` · you're ` : ""}` : status === "reconnecting" ? "Reconnecting…" : "Connecting…"}
@@ -723,6 +738,8 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
           </ul>
         </Sheet>
       )}
+
+      {sheet === "rooms" && <RoomSwitcherSheet current={room} onClose={() => setSheet(null)} />}
 
       {sheet === "menu" && (
         <Sheet title={`#${room}`} onClose={() => setSheet(null)}>

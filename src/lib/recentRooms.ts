@@ -7,7 +7,22 @@ export type RecentRoom = { room: string; at: number };
 /** How many rooms the opening screen remembers. */
 export const MAX_RECENT_ROOMS = 12;
 
-const ROOM_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+/** A valid room name: letters, numbers, - and _, up to 40. */
+export const ROOM_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+
+/** Turns what someone typed ("Friday Game Night") into a room name ("friday-game-night"). */
+export const roomSlug = (s: string) =>
+  s.trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9_-]/g, "").replace(/^[-_]+/, "").slice(0, 40);
+
+/**
+ * The rooms to offer in the room switcher: the room on screen first, then the others
+ * newest first. The room on screen is added if this device hasn't noted it yet.
+ */
+export function switcherRooms(list: RecentRoom[], current: string, now: number): RecentRoom[] {
+  const here = list.find((r) => r.room === current) ?? { room: current, at: now };
+  const others = list.filter((r) => r.room !== current);
+  return ROOM_RE.test(current) ? [here, ...others] : others;
+}
 
 /** Reads the stored list, dropping anything malformed, duplicated or beyond the limit. */
 export function parseRecentRooms(raw: string | null): RecentRoom[] {

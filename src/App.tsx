@@ -1,13 +1,12 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Backdrop } from "./components/Backdrop";
 import { ChatScreen } from "./components/ChatScreen";
-import { lastVisited, type RecentRoom } from "./lib/recentRooms";
+import { lastVisited, ROOM_RE, roomSlug as slug } from "./lib/recentRooms";
+import { useRecentRooms } from "./lib/useRecentRooms";
 import { passkeyErrorMessage, passkeysSupported, prepareUnlock, unlockWithPasskey } from "./lib/passkeys";
-import { forgetRooms, markJoinPress, recentRooms, savedName, savedPassword, saveName, savePassword, takeJoinPress } from "./lib/storage";
+import { forgetRooms, markJoinPress, savedName, savedPassword, saveName, savePassword, takeJoinPress } from "./lib/storage";
 
-const ROOM_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const ORBIT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const slug = (s: string) => s.trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9_-]/g, "").replace(/^[-_]+/, "").slice(0, 40);
 
 // unlocked: this device signed in to the password room recently, so no password needed.
 // passkeys: someone added a Face ID / fingerprint passkey to the room.
@@ -67,42 +66,13 @@ function Landing({ error }: { error?: string }) {
   );
 }
 
-type RoomStatus = "open" | "locked" | "unknown";
-
 /** Rooms this device has been in, newest first, each with a Join button. */
 function RecentRooms() {
-  const [rooms, setRooms] = useState<RecentRoom[]>(recentRooms);
-  const [status, setStatus] = useState<Record<string, RoomStatus>>({});
-
-  useEffect(() => {
-    let live = true;
-    // Ask the server about each room: show which need a password, and drop rooms that
-    // were deleted (or expired), since their Join button would only start a new, empty room.
-    Promise.all(rooms.map(async ({ room }) => {
-      try {
-        const r = await fetch(`/api/rooms/${encodeURIComponent(room)}`);
-        if (!r.ok) return [room, "unknown"] as const;
-        const info: RoomInfo = await r.json();
-        return [room, !info.exists ? "gone" : info.hasPassword && !info.unlocked ? "locked" : "open"] as const;
-      } catch {
-        return [room, "unknown"] as const;
-      }
-    })).then((results) => {
-      if (!live) return;
-      const gone = results.filter(([, st]) => st === "gone").map(([room]) => room);
-      if (gone.length) {
-        forgetRooms(gone);
-        setRooms((list) => list.filter((r) => !gone.includes(r.room)));
-      }
-      setStatus(Object.fromEntries(results.filter(([, st]) => st !== "gone")) as Record<string, RoomStatus>);
-    });
-    return () => { live = false; };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const { rooms, status, remove } = useRecentRooms();
 
   if (!rooms.length) return null;
   const now = Date.now();
   const join = (room: string) => { markJoinPress(room); location.assign(`/${room}`); };
-  const remove = (room: string) => { forgetRooms([room]); setRooms((list) => list.filter((r) => r.room !== room)); };
 
   return (
     <section aria-labelledby="recent-rooms" className="flex flex-col gap-2 border-t border-line pt-4">
