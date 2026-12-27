@@ -13,6 +13,7 @@ import { createLinkPreviewer, firstUrl } from "./linkPreview.js";
 import { createSessions, deviceOf, ensureDevice, passwordVersion, SESSION_IDLE_DAYS } from "./sessions.js";
 import { createChallenges, verifyRegistration, verifyAssertion, ALGORITHMS, PASSKEY_LIMITS } from "./webauthn.js";
 import { newConnId, publicShare, cleanRtc, rtcAllowed, rtcBucket, createIceProvider, SHARE_LIMITS } from "./screenShare.js";
+import { createVideoStore, UploadError, VIDEO_TYPES, VIDEO_LIMITS } from "./videos.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const GIPHY_API_KEY = process.env.GIPHY_API_KEY ?? "";
@@ -23,8 +24,14 @@ const ROOM_TTL_MS = Number(process.env.ROOM_TTL_DAYS ?? 0) * 86_400_000;
 const DATA_DIR = process.env.DATA_DIR ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../data");
 const DIST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist");
 
-const db = new Db(process.env.DATABASE_FILE ?? path.join(DATA_DIR, "flare.db"));
-const store = new RoomStore(db);
+const DATABASE_FILE = process.env.DATABASE_FILE ?? path.join(DATA_DIR, "flare.db");
+const db = new Db(DATABASE_FILE);
+// Uploaded videos go in DATA_DIR/videos (on Railway: the mounted volume). A database file named
+// on its own (as in tests) gets its own folder beside it, so two servers never share one.
+const VIDEO_DIR = process.env.VIDEO_DIR ?? (process.env.DATABASE_FILE ? `${DATABASE_FILE}-videos` : path.join(DATA_DIR, "videos"));
+const videos = createVideoStore({ db, dir: VIDEO_DIR });
+videos.sweep();
+const store = new RoomStore(db, { videos });
 const translator = createTranslator();
 // Remembered sign-ins to password rooms (server/sessions.js), and passkey challenges (server/webauthn.js).
 const sessions = createSessions(db);
@@ -63,6 +70,7 @@ const CSP = [
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://*.giphy.com https://media.tenor.com https://c.tenor.com https://i.imgur.com https://static.klipy.com",
+  "media-src 'self' blob:",
   "connect-src 'self' ws: wss:",
   "worker-src 'self'",
   "frame-ancestors 'none'",
@@ -133,7 +141,11 @@ function serveLinkImage(res, key) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   try {
-    if (url.pathname === "/api/config") return json(res, 200, { giphy: !!GIPHY_API_KEY, translation: translator.enabled, pushKey: vapid?.publicKey ?? null });
+    if (url.pathname === "/api/config") return json(res, 200, { giphy: !!GIPHY_API_KEY, translation: translator.enabled, pushKey: vapid?.publicKey ?? null, videoMaxBytes: VIDEO_LIMITS.maxBytes });
+    const videoUpload = /^\/api\/rooms\/([^/]+)\/videos$/.exec(url.pathname);
+    if (videoUpload) return await handleVideoUpload(req, res, decodeURIComponent(videoUpload[1]), url);
+    const videoFile = /^\/api\/videos\/([0-9a-f]{32})$/.exec(url.pathname);
+    if (videoFile) return serveVideo(req, res, videoFile[1]);
     const notifyMatch = /^\/api\/rooms\/([^/]+)\/messages$/.exec(url.pathname);
     if (notifyMatch) return await handleNotify(req, res, decodeURIComponent(notifyMatch[1]));
     const imageMatch = /^\/api\/link-image\/([0-9a-f]{32})$/.exec(url.pathname);
@@ -164,6 +176,89 @@ const server = http.createServer(async (req, res) => {
     json(res, 502, { error: "Something went wrong." });
   }
 });
+
+// ---------- Videos: upload into a room, and play them back ----------
+
+/** True unless the request says it comes from another site's page. */
+function sameSite(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try { return new URL(origin).host === req.headers.host; } catch { return false; }
+}
+
+/**
+ * POST /api/rooms/<room>/videos with the video file as the body. Only someone who has
+ * the room open right now (their browser's secret id is in the x-flare-client header)
+ * can upload. Replies with the upload's id, which the browser then sends as a message.
+ */
+async function handleVideoUpload(req, res, rawRoom, url) {
+  const refuse = (status, error) => {
+    // Don't read a refused upload: say why and close, so the browser stops sending.
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", connection: "close" });
+    res.end(JSON.stringify({ error }));
+  };
+  if (req.method !== "POST") return refuse(405, "Use POST.");
+  if (!sameSite(req)) return refuse(403, "Not allowed from another site.");
+  const name = normalizeRoomName(rawRoom);
+  const room = name ? store.get(name) : null;
+  if (!room) return refuse(404, "This room doesn't exist.");
+  const clientId = req.headers["x-flare-client"];
+  if (typeof clientId !== "string" || clientId.length < 16 || clientId.length > 100) return refuse(400, "Missing client id.");
+  const authorId = authorIdFor(clientId);
+  if (!room.isConnected(authorId)) return refuse(403, "Open the room first, then send the video.");
+  if (room.hasPassword && !sessions.valid(room, deviceOf(req))) return refuse(403, "Open the room first, then send the video.");
+  try {
+    const row = await videos.receive(req, {
+      room: room.name, authorId,
+      width: url.searchParams.get("w"), height: url.searchParams.get("h"), duration: url.searchParams.get("d"),
+    });
+    return json(res, 201, { id: row.id, size: row.size });
+  } catch (err) {
+    if (err instanceof UploadError) return refuse(err.status, err.message);
+    throw err;
+  }
+}
+
+/** GET /api/videos/<id>: a video that was sent in a room, with byte ranges so phones can play and seek. */
+function serveVideo(req, res, id) {
+  if (req.method !== "GET" && req.method !== "HEAD") return json(res, 405, { error: "Use GET." });
+  const row = videos.get(id);
+  const room = row?.messageId ? store.get(row.room) : null;
+  if (!room) return json(res, 404, { error: "That video is gone." });
+  // A password room's videos play only on devices signed in to it, like its messages.
+  if (room.hasPassword && !sessions.valid(room, deviceOf(req))) return json(res, 403, { error: "Open the room to watch this video." });
+  let stat;
+  try { stat = fs.statSync(videos.file(row)); } catch { return json(res, 404, { error: "That video is gone." }); }
+  const headers = {
+    "content-type": VIDEO_TYPES[row.ext] ?? "application/octet-stream",
+    "accept-ranges": "bytes",
+    "cache-control": "private, max-age=604800, immutable",
+    "content-security-policy": "default-src 'none'; sandbox",
+    "x-content-type-options": "nosniff",
+    "cross-origin-resource-policy": "same-origin",
+  };
+  let start = 0;
+  let end = stat.size - 1;
+  let status = 200;
+  const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? "").trim());
+  if (range && (range[1] || range[2])) {
+    if (range[1]) { start = Number(range[1]); if (range[2]) end = Math.min(Number(range[2]), stat.size - 1); }
+    else start = Math.max(0, stat.size - Number(range[2])); // the last N bytes
+    if (start > end || start >= stat.size) {
+      res.writeHead(416, { ...headers, "content-range": `bytes */${stat.size}` });
+      return res.end();
+    }
+    status = 206;
+    headers["content-range"] = `bytes ${start}-${end}/${stat.size}`;
+  }
+  headers["content-length"] = end - start + 1;
+  res.writeHead(status, headers);
+  if (req.method === "HEAD") return res.end();
+  const stream = fs.createReadStream(videos.file(row), { start, end });
+  stream.on("error", () => res.destroy());
+  res.on("close", () => stream.destroy());
+  stream.pipe(res);
+}
 
 // ---------- Passkeys: open a password room with Face ID or a fingerprint ----------
 
@@ -651,6 +746,7 @@ wss.on("connection", (ws, req) => {
         tokens -= 1;
         if (!translator.enabled) delete msg.translateTo;
         const message = store.post(room, member, msg);
+        if (message.kind === "video") videos.sweep(); // older videos the room had to let go of
         if (message.sentLang && translator.enabled) message.translating = new Set([message.sentLang]);
         deliverMessage(room, message);
         pushToRoom(room, message);
@@ -705,6 +801,7 @@ wss.on("connection", (ws, req) => {
       }
       if (msg.type === "delete") {
         const message = store.delete(room, member, msg);
+        if (message.kind === "video") videos.sweep(); // its file goes now
         return broadcastOrbit(room, message.channel, { type: "message_deleted", id: message.id });
       }
       if (msg.type === "react") {
@@ -729,6 +826,7 @@ wss.on("connection", (ws, req) => {
       }
       if (msg.type === "delete_orbit") {
         const { channel, moved } = store.deleteChannel(room, member, msg);
+        videos.sweep(); // the orbit's videos go with it
         broadcast(room, orbitsMessage(room, { kind: "delete", id: channel.id, name: channel.name, by: member.name, authorId: member.authorId }));
         const main = JSON.stringify({ type: "orbit_messages", channel: DEFAULT_CHANNEL, messages: room.channelMessages(DEFAULT_CHANNEL).map(publicMessage) });
         for (const other of moved) if (other.readyState === other.OPEN) other.send(main);
@@ -781,6 +879,7 @@ wss.on("connection", (ws, req) => {
       }
       if (msg.type === "delete_room") {
         store.deleteRoom(room, member);
+        videos.sweep(); // and the room's videos
         room.shares.clear();
         broadcast(room, { type: "room_deleted", by: member.name });
         for (const other of room.connections.keys()) other.close(4000, "room deleted");
@@ -828,6 +927,7 @@ setInterval(() => {
   for (const [k, f] of passkeyFailures) if (f.until < Date.now() && f.count === 0) passkeyFailures.delete(k);
   sessions.sweep();
   challenges.sweep();
+  videos.sweep();
   for (const [k, at] of pushTestAt) if (at < Date.now() - 60_000) pushTestAt.delete(k);
 }, 10 * 60_000).unref();
 setInterval(() => previews.sweep(), 6 * 3600_000).unref();
@@ -841,6 +941,9 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
     process.exit(0);
   });
 }
+
+// Big videos on slow phone connections can take a while to arrive.
+server.requestTimeout = 30 * 60_000;
 
 server.listen(PORT, () => {
   console.log(`Flare server on http://localhost:${PORT}${GIPHY_API_KEY ? "" : " (GIF search off: set GIPHY_API_KEY)"}${translator.enabled ? ` (translation: ${translator.provider})` : " (translation off: set ANTHROPIC_API_KEY or DEEPL_API_KEY)"}${vapid ? " (web push on)" : " (web push off: set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)"}${previews.enabled ? " (link previews on)" : " (link previews off)"}${ice.turn ? " (screen share: STUN + TURN)" : " (screen share: STUN only)"}`);

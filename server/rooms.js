@@ -13,6 +13,8 @@ export const LIMITS = {
   imageBytes: 3_500_000, // base64 characters of a data URL (~2.6 MB binary)
   backgroundBytes: 3_500_000, // same limit for a room's custom background
   roomImageBytes: 60_000_000, // all images kept in one room's history
+  // All videos kept in one room; past this the room's oldest videos are removed (VIDEO_ROOM_MB).
+  roomVideoBytes: Math.round((Number(process.env.VIDEO_ROOM_MB) > 0 ? Number(process.env.VIDEO_ROOM_MB) : 1000) * 1024 * 1024),
   history: 500, // messages kept per orbit
   channels: 20, // orbits per room, "main" included
   channelName: 32,
@@ -117,6 +119,7 @@ class Room {
     this.seq = saved?.seq ?? 0; // increases by one per message; defines the one true order
     this.messages = saved?.messages ?? [];
     this.imageBytes = this.messages.reduce((n, m) => n + (m.kind === "image" ? m.src.length : 0), 0);
+    this.videoBytes = this.messages.reduce((n, m) => n + videoSize(m), 0);
     this.connections = new Map(); // connection -> member
     this.colorByAuthor = saved?.colors ?? new Map(); // keeps someone's color if they rejoin
     this.background = saved?.background ?? null; // custom background image (data URL); null = default space scene
@@ -190,6 +193,7 @@ class Room {
     message.channel ??= DEFAULT_CHANNEL;
     this.messages.push(message);
     this.imageBytes += message.kind === "image" ? message.src.length : 0;
+    this.videoBytes += videoSize(message);
     const trimmed = [];
     // Each orbit keeps its own latest messages, so a busy orbit never pushes out a quiet one's.
     const inOrbit = this.messages.filter((m) => m.channel === message.channel);
@@ -201,6 +205,13 @@ class Room {
       trimmed.push(this.messages[0]);
       this.remove(this.messages[0]);
     }
+    // Too many videos: the room's oldest videos go (never the one just sent).
+    while (this.videoBytes > LIMITS.roomVideoBytes) {
+      const oldest = this.messages.find((m) => m.kind === "video" && m !== message);
+      if (!oldest) break;
+      trimmed.push(oldest);
+      this.remove(oldest);
+    }
     this.lastActivity = Date.now();
     return trimmed;
   }
@@ -210,8 +221,11 @@ class Room {
     if (i === -1) return;
     this.messages.splice(i, 1);
     if (message.kind === "image") this.imageBytes -= message.src.length;
+    this.videoBytes -= videoSize(message);
   }
 }
+
+const videoSize = (m) => (m.kind === "video" ? Number(m.media?.size) || 0 : 0);
 
 function publicMember(m) {
   return { authorId: m.authorId, name: m.name, color: m.color, channel: m.channel };
@@ -238,6 +252,7 @@ export function publicMessage(msg) {
     bot: msg.bot || undefined, // posted through the notification endpoint, not by a person
     preview: msg.preview ?? undefined, // link preview card (title, description, image) for the first link
     channel: msg.channel ?? DEFAULT_CHANNEL, // the orbit it was posted in
+    media: msg.media ?? undefined, // a video's size, width, height and length, for its player
     reactions: [...msg.reactions].map(([emoji, users]) => ({
       emoji,
       users: [...users].map(([authorId, name]) => ({ authorId, name })),
@@ -246,9 +261,13 @@ export function publicMessage(msg) {
 }
 
 export class RoomStore {
-  /** `db` (optional) saves everything to disk; without it rooms live only in memory. */
-  constructor(db = null) {
+  /**
+   * `db` (optional) saves everything to disk; without it rooms live only in memory.
+   * `videos` (optional, server/videos.js) holds uploaded videos; without it videos can't be sent.
+   */
+  constructor(db = null, { videos = null } = {}) {
     this.db = db;
+    this.videos = videos;
     this.rooms = new Map(); // rooms currently in memory; others are loaded from disk on demand
   }
 
@@ -392,6 +411,7 @@ export class RoomStore {
   }
 
   post(room, member, { tempId, kind, text, src, lang, translateTo, channel: rawChannel }) {
+    let video = null;
     // Messages go to the orbit they were written in (it may differ from the one on screen
     // when a message waited to be resent); older clients that send none post to the one on screen.
     const channel = rawChannel == null ? member.channel ?? DEFAULT_CHANNEL : normalizeChannelId(rawChannel);
@@ -406,6 +426,11 @@ export class RoomStore {
       if (!DATA_IMAGE.test(src)) throw new ChatError("invalid", "Only PNG, JPEG, GIF and WebP images can be sent.");
     } else if (kind === "gif") {
       if (!isAllowedGifUrl(src)) throw new ChatError("invalid", "GIFs must come from GIPHY, Tenor, Imgur or KLIPY.");
+    } else if (kind === "video") {
+      // `src` is the id the upload endpoint gave back; the video must be this person's, in this room, not sent yet.
+      video = this.videos?.pending(src, room.name, member.authorId) ?? null;
+      if (!video) throw new ChatError("not_found", "That video's upload has run out. Send the video again.");
+      src = `/api/videos/${video.id}`;
     } else {
       throw new ChatError("invalid", "Unknown message type.");
     }
@@ -425,11 +450,12 @@ export class RoomStore {
       sentLang: null,
       translations: {}, // lang -> translated text
       channel,
+      media: video ? { size: video.size, width: video.width ?? undefined, height: video.height ?? undefined, duration: video.duration ?? undefined } : undefined,
     };
     // Ask for a translation only when there's text, a known source language, and a different target.
     if (text && message.lang && isLanguage(translateTo) && translateTo !== message.lang) message.sentLang = translateTo;
     const trimmed = room.add(message);
-    this.db?.addMessage(room, message, trimmed);
+    this.db?.addMessage(room, message, trimmed, video?.id);
     return message;
   }
 

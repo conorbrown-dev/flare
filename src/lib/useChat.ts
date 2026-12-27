@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { clientId, savedName, saveName, uid } from "./storage";
+import type { PickedVideo } from "./media";
 import type { Me, Member, Message, Orbit, Outgoing, Share, SystemLine } from "./types";
 import { DEFAULT_ICE, type RtcData } from "./screenShare";
 
@@ -105,6 +106,17 @@ export function useChat({ room, name, password, announce, channel: initialChanne
   const announced = useRef(!announce);
   const leaving = useRef<(() => void) | null>(null); // resolves leave() once the server confirms
   const outbox = useRef(new Map<string, Message>()); // tempId -> our unconfirmed message (with its orbit)
+  // tempId -> a video we're sending: the file (kept for Retry) and its upload while it runs.
+  const videoFiles = useRef(new Map<string, { video: PickedVideo; xhr?: XMLHttpRequest }>());
+  /** Our video was posted or discarded: stop any upload and let go of the file. */
+  const forgetVideo = (tempId: string) => {
+    const entry = videoFiles.current.get(tempId);
+    if (!entry) return;
+    videoFiles.current.delete(tempId);
+    entry.xhr?.abort();
+    // The posted message plays from the server now; give the page a moment to switch over.
+    setTimeout(() => URL.revokeObjectURL(entry.video.url), 5000);
+  };
   const lastSeq = useRef(0);
   // This device's Web Push subscription for the room, re-sent on every (re)join so the
   // server knows which connection belongs to which device.
@@ -185,7 +197,8 @@ export function useChat({ room, name, password, announce, channel: initialChanne
             // Still sharing after a dropped connection: tell the room again (quietly).
             if (sharing.current) sock.send(JSON.stringify({ type: "share_start", resume: true }));
             for (const m of outbox.current.values()) {
-              if (!m.failed) sock.send(JSON.stringify({ type: "send", tempId: m.tempId, kind: m.kind, text: m.text, src: m.src, lang: m.lang, translateTo: m.sentLang, channel: m.channel ?? MAIN }));
+              // A video still uploading is sent once its upload finishes.
+              if (!m.failed && !(m.kind === "video" && !m.src)) sock.send(JSON.stringify({ type: "send", tempId: m.tempId, kind: m.kind, text: m.text, src: m.src, lang: m.lang, translateTo: m.sentLang, channel: m.channel ?? MAIN }));
             }
             break;
           }
@@ -193,7 +206,7 @@ export function useChat({ room, name, password, announce, channel: initialChanne
             const m: Message = msg.message;
             lastSeq.current = Math.max(lastSeq.current, m.seq);
             const mine = m.authorId === meRef.current?.authorId;
-            if (mine && m.tempId) outbox.current.delete(m.tempId);
+            if (mine && m.tempId) { outbox.current.delete(m.tempId); forgetVideo(m.tempId); }
             const where = m.channel ?? MAIN;
             bumpOrbit(where, m.seq);
             // Our own message from another tab, posted in an orbit this tab isn't showing.
@@ -430,9 +443,82 @@ export function useChat({ room, name, password, announce, channel: initialChanne
     raw({ type: "send", tempId, ...out, channel: channelRef.current }); // if offline it goes out after reconnecting
   }, [name, raw]);
 
+  /** Changes one of our unconfirmed messages, in the outbox and on screen. */
+  const patchOutgoing = (tempId: string, patch: Partial<Message>) => {
+    const m = outbox.current.get(tempId);
+    if (!m) return;
+    const next = { ...m, ...patch };
+    outbox.current.set(tempId, next);
+    setMessages((list) => ordered(list.map((x) => (x.tempId === tempId && (x.pending || x.failed) ? next : x))));
+  };
+
+  /**
+   * Uploads a video (over HTTP, with progress), then sends it as a message. The video
+   * plays from this device while it uploads; a failed upload shows Retry.
+   */
+  const startUpload = (tempId: string) => {
+    const entry = videoFiles.current.get(tempId);
+    if (!entry || !outbox.current.has(tempId)) return;
+    entry.xhr?.abort();
+    const { video } = entry;
+    const xhr = new XMLHttpRequest();
+    entry.xhr = xhr;
+    const q = new URLSearchParams();
+    if (video.width) q.set("w", String(video.width));
+    if (video.height) q.set("h", String(video.height));
+    if (video.duration) q.set("d", String(video.duration));
+    xhr.open("POST", `/api/rooms/${encodeURIComponent(room)}/videos?${q}`);
+    xhr.setRequestHeader("x-flare-client", clientId());
+    xhr.setRequestHeader("content-type", video.file.type || "application/octet-stream");
+    let shown = 0;
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const p = e.loaded / e.total;
+      if (p - shown >= 0.02 || p === 1) { shown = p; patchOutgoing(tempId, { uploading: p }); }
+    };
+    const fail = (why: string) => {
+      if (entry.xhr !== xhr) return;
+      entry.xhr = undefined;
+      patchOutgoing(tempId, { pending: false, failed: why, uploading: undefined, src: undefined });
+    };
+    xhr.onerror = () => fail("the upload stopped. Check your connection.");
+    xhr.ontimeout = () => fail("the upload took too long.");
+    xhr.onload = () => {
+      if (entry.xhr !== xhr) return;
+      let body: { id?: string; error?: string } = {};
+      try { body = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      if (xhr.status !== 201 || !body.id) return fail(body.error ? body.error.replace(/\.$/, "") : `the server said ${xhr.status}`);
+      entry.xhr = undefined;
+      patchOutgoing(tempId, { src: body.id, uploading: undefined });
+      const m = outbox.current.get(tempId)!;
+      raw({ type: "send", tempId, kind: "video", src: body.id, text: m.text, lang: m.lang, translateTo: m.sentLang, channel: m.channel ?? MAIN });
+    };
+    patchOutgoing(tempId, { pending: true, failed: undefined, uploading: 0, src: undefined });
+    xhr.send(video.file);
+  };
+
+  const sendVideo = useCallback((video: PickedVideo, out: Omit<Outgoing, "kind" | "src">) => {
+    const me = meRef.current;
+    const tempId = uid(12);
+    const temp: Message = {
+      id: `temp-${tempId}`, seq: Number.MAX_SAFE_INTEGER, tempId, pending: true,
+      authorId: me?.authorId ?? "", name: me?.name ?? name, color: me?.color ?? 0,
+      kind: "video", text: out.text, localSrc: video.url, uploading: 0,
+      media: { size: video.file.size, width: video.width, height: video.height, duration: video.duration },
+      createdAt: Date.now(), reactions: [], channel: channelRef.current, lang: out.lang,
+      sentLang: out.text && out.translateTo && out.translateTo !== out.lang ? out.translateTo : undefined,
+    };
+    outbox.current.set(tempId, temp);
+    videoFiles.current.set(tempId, { video });
+    setMessages((list) => ordered([...list, temp]));
+    startUpload(tempId);
+  }, [name, room, raw]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const retryFailed = useCallback((tempId: string) => {
     const m = outbox.current.get(tempId);
     if (!m) return;
+    // A video goes up again (its earlier upload may have run out).
+    if (m.kind === "video" && videoFiles.current.has(tempId)) return startUpload(tempId);
     const again = { ...m, pending: true, failed: undefined };
     outbox.current.set(tempId, again);
     setMessages((list) => ordered(list.map((x) => (x.tempId === tempId && (x.failed || x.pending) ? again : x))));
@@ -452,6 +538,7 @@ export function useChat({ room, name, password, announce, channel: initialChanne
 
   const discardFailed = useCallback((tempId: string) => {
     outbox.current.delete(tempId);
+    forgetVideo(tempId);
     setMessages((list) => list.filter((x) => !(x.tempId === tempId && (x.failed || x.pending))));
   }, []);
 
@@ -464,7 +551,7 @@ export function useChat({ room, name, password, announce, channel: initialChanne
     passkeysOff: () => raw({ type: "passkeys_off" }) || offline(),
     signOutDevices: () => raw({ type: "sign_out_devices" }) || offline(),
     connId, shares, iceServers, rtcHandler,
-    send, retryFailed, discardFailed, leave,
+    send, sendVideo, retryFailed, discardFailed, leave,
     edit: (id: string, text: string) => raw({ type: "edit", id, text }) || offline(),
     remove: (id: string) => raw({ type: "delete", id }) || offline(),
     react: (id: string, emoji: string) => raw({ type: "react", id, emoji }) || offline(),

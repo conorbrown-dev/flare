@@ -3,7 +3,7 @@ import { colorFor, colorName, PALETTE } from "../lib/colors";
 import { applyTheme, DEFAULT_THEME, normalizeHex, THEME_PRESETS, themeFor, themeName } from "../lib/theme";
 import { existingPushSubscription, notificationPermission, notify, notifyNow, pushSupported, requestNotifications, subscribePush } from "../lib/notify";
 import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "../lib/languages";
-import { prepareImage } from "../lib/media";
+import { isVideoFile, prepareImage } from "../lib/media";
 import {
   notificationsWanted, pushWanted, rememberRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
   setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted, seenOrbits, saveSeenOrbits, savePassword, clientId,
@@ -62,6 +62,7 @@ function preview(m: Pick<Message, "kind" | "text">) {
   const text = m.text ? plainText(m.text) : "";
   if (m.kind === "image") return text ? `📷 ${text}` : "📷 sent an image";
   if (m.kind === "gif") return "sent a GIF";
+  if (m.kind === "video") return text ? `🎬 ${text}` : "🎬 sent a video";
   return text;
 }
 
@@ -404,7 +405,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   useEffect(() => {
     const paste = (e: ClipboardEvent) => {
       if ((e.target as HTMLElement)?.closest?.("textarea,input")) return; // the composer handles its own
-      const file = Array.from(e.clipboardData?.items ?? []).find((i) => i.kind === "file" && i.type.startsWith("image/"))?.getAsFile();
+      const file = Array.from(e.clipboardData?.items ?? []).find((i) => i.kind === "file" && (i.type.startsWith("image/") || i.type.startsWith("video/")))?.getAsFile();
       if (file) { e.preventDefault(); composer.current?.attach(file); }
     };
     window.addEventListener("paste", paste);
@@ -414,7 +415,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   function toggleBlurMedia() {
     const on = !blurMedia;
     setBlurMediaWanted(on); setBlurMedia(on);
-    toast(on ? "Images and link previews are blurred until you tap Show." : "Images and link previews show right away.");
+    toast(on ? "Images, videos and link previews are blurred until you tap Show." : "Images, videos and link previews show right away.");
   }
 
   // Face ID / fingerprint unlock for this password room (a passkey on this device or in its password manager).
@@ -550,7 +551,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
       onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false); }}
       onDrop={(e) => {
         setDragging(false);
-        const file = Array.from(e.dataTransfer.files).find((f) => f.type.startsWith("image/"));
+        const file = Array.from(e.dataTransfer.files).find((f) => f.type.startsWith("image/") || isVideoFile(f));
         if (file) { e.preventDefault(); composer.current?.attach(file); }
       }}
     >
@@ -723,6 +724,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
         handle={composer}
         editing={editing}
         onSend={(out) => { atBottom.current = true; chat.send({ ...out, lang: myLang, translateTo: canTranslate ? translateTo : null }); }}
+        onSendVideo={(video, text) => { atBottom.current = true; chat.sendVideo(video, { text, lang: myLang, translateTo: canTranslate ? translateTo : null }); }}
         languageNote={canTranslate && translateTo && translateTo !== myLang ? `Writing in ${nativeName(myLang)} · sending in ${nativeName(translateTo)}` : null}
         onOpenLanguage={() => setSheet("language")}
         onSaveEdit={chat.edit}
@@ -733,7 +735,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
 
       {dragging && (
         <div className="absolute inset-0 z-50 grid place-items-center bg-black/60 border-2 border-dashed border-primary pointer-events-none">
-          <p className="text-primary text-lg">Drop the image to send it</p>
+          <p className="text-primary text-lg">Drop the image or video to send it</p>
         </div>
       )}
 

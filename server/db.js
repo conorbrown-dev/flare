@@ -91,6 +91,20 @@ const SCHEMA = `
     data       TEXT,
     fetched_at INTEGER NOT NULL
   );
+  -- Video uploads (see server/videos.js): the file is on disk as <id>.<ext>.
+  -- message_id is set once the upload is sent as a message.
+  CREATE TABLE IF NOT EXISTS videos (
+    id         TEXT PRIMARY KEY,
+    room       TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
+    author_id  TEXT NOT NULL,
+    ext        TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    width      INTEGER,
+    height     INTEGER,
+    duration   REAL,
+    created_at INTEGER NOT NULL,
+    message_id TEXT
+  );
   CREATE TABLE IF NOT EXISTS link_images (
     key        TEXT PRIMARY KEY,
     url        TEXT NOT NULL,
@@ -124,6 +138,7 @@ export class Db {
     if (!msgColumns.has("translations")) this.db.exec("ALTER TABLE messages ADD COLUMN translations TEXT NOT NULL DEFAULT '{}'");
     if (!msgColumns.has("bot")) this.db.exec("ALTER TABLE messages ADD COLUMN bot INTEGER NOT NULL DEFAULT 0");
     if (!msgColumns.has("preview")) this.db.exec("ALTER TABLE messages ADD COLUMN preview TEXT");
+    if (!msgColumns.has("media")) this.db.exec("ALTER TABLE messages ADD COLUMN media TEXT"); // a video's size and shape
     // Messages from before orbits existed all belong to the room's main orbit.
     if (!msgColumns.has("channel")) this.db.exec("ALTER TABLE messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'main'");
     const q = (sql) => this.db.prepare(sql);
@@ -136,8 +151,8 @@ export class Db {
       saveAgentToken: q("UPDATE rooms SET agent_token_hash = ?, agent_token_created = ? WHERE name = ?"),
       deleteRoom: q("DELETE FROM rooms WHERE name = ?"),
       getMessages: q("SELECT * FROM messages WHERE room = ? ORDER BY seq"),
-      insertMessage: q(`INSERT INTO messages (id, room, seq, temp_id, author_id, name, color, kind, text, src, created_at, edited_at, reactions, lang, sent_lang, translations, bot, channel)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      insertMessage: q(`INSERT INTO messages (id, room, seq, temp_id, author_id, name, color, kind, text, src, created_at, edited_at, reactions, lang, sent_lang, translations, bot, channel, media)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       updateMessage: q("UPDATE messages SET text = ?, edited_at = ?, reactions = ?, translations = ? WHERE id = ?"),
       deleteMessage: q("DELETE FROM messages WHERE id = ?"),
       getChannels: q("SELECT * FROM channels WHERE room = ? ORDER BY created_at"),
@@ -172,6 +187,15 @@ export class Db {
       saveLinkImage: q(`INSERT INTO link_images (key, url, type, width, height, data, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (key) DO UPDATE SET url = excluded.url, type = excluded.type, width = excluded.width,
                           height = excluded.height, data = excluded.data, fetched_at = excluded.fetched_at`),
+      addVideo: q(`INSERT INTO videos (id, room, author_id, ext, size, width, height, duration, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      getVideo: q("SELECT * FROM videos WHERE id = ?"),
+      claimVideo: q("UPDATE videos SET message_id = ? WHERE id = ?"),
+      deleteVideo: q("DELETE FROM videos WHERE id = ?"),
+      videoBytes: q("SELECT COALESCE(SUM(size), 0) AS total FROM videos"),
+      videoIds: q("SELECT id FROM videos"),
+      // Uploads never sent in time, and videos whose message no longer exists.
+      orphanVideos: q(`SELECT id, ext FROM videos WHERE (message_id IS NULL AND created_at < ?)
+                       OR (message_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.id = videos.message_id))`),
       sweepLinkPreviews: q("DELETE FROM link_previews WHERE fetched_at < ?"),
       // An old image goes only once no saved message shows it.
       sweepLinkImages: q(`DELETE FROM link_images WHERE fetched_at < ?
@@ -215,6 +239,7 @@ export class Db {
         bot: !!m.bot,
         preview: parsePreview(m.preview),
         channel: m.channel ?? "main",
+        media: parsePreview(m.media) ?? undefined,
       })),
     };
   }
@@ -274,12 +299,13 @@ export class Db {
     this.q.deletePushSub.run(room.name, endpoint);
   }
 
-  /** Adds a message and drops any trimmed ones in a single transaction. */
-  addMessage(room, m, trimmed) {
+  /** Adds a message (claiming its video upload, if any) and drops any trimmed ones in a single transaction. */
+  addMessage(room, m, trimmed, videoId = null) {
     this.transaction(() => {
       this.q.insertMessage.run(m.id, room.name, m.seq, m.tempId ?? null, m.authorId, m.name, m.color, m.kind,
         m.text ?? null, m.src ?? null, m.createdAt, m.editedAt ?? null, reactionsToJson(m.reactions),
-        m.lang ?? null, m.sentLang ?? null, JSON.stringify(m.translations ?? {}), m.bot ? 1 : 0, m.channel ?? "main");
+        m.lang ?? null, m.sentLang ?? null, JSON.stringify(m.translations ?? {}), m.bot ? 1 : 0, m.channel ?? "main", m.media ? JSON.stringify(m.media) : null);
+      if (videoId) this.q.claimVideo.run(m.id, videoId); // the upload now belongs to this message
       for (const old of trimmed) this.q.deleteMessage.run(old.id);
       this.q.touchRoom.run(room.lastActivity, room.seq, room.name);
     });
@@ -319,6 +345,18 @@ export class Db {
     this.q.sweepLinkPreviews.run(cutoff);
     this.q.sweepLinkImages.run(cutoff);
   }
+
+  // ----- Video uploads (server/videos.js) -----
+  #video(r) {
+    return r ? { id: r.id, room: r.room, authorId: r.author_id, ext: r.ext, size: r.size, width: r.width, height: r.height, duration: r.duration, createdAt: r.created_at, messageId: r.message_id } : null;
+  }
+  addVideo(v) { this.q.addVideo.run(v.id, v.room, v.authorId, v.ext, v.size, v.width ?? null, v.height ?? null, v.duration ?? null, v.createdAt); }
+  getVideo(id) { return this.#video(this.q.getVideo.get(id)); }
+  claimVideo(id, messageId) { this.q.claimVideo.run(messageId, id); }
+  deleteVideo(id) { this.q.deleteVideo.run(id); }
+  videoBytes() { return Number(this.q.videoBytes.get().total); }
+  videoIds() { return this.q.videoIds.all().map((r) => r.id); }
+  orphanVideos(unclaimedBefore) { return this.q.orphanVideos.all(unclaimedBefore); }
 
   // ----- Remembered sign-ins (server/sessions.js) -----
   getSession(room, device) {

@@ -19,6 +19,9 @@ export type LinkPreview = {
   imageHeight?: number;
 };
 
+/** What Flare knows about a video, so its player has the right shape before it loads. */
+export type VideoInfo = { size?: number; width?: number; height?: number; duration?: number };
+
 export type Reaction = { emoji: string; users: { authorId: string; name: string }[] };
 
 export type Message = {
@@ -28,7 +31,7 @@ export type Message = {
   authorId: string;
   name: string;
   color: number;
-  kind: "text" | "image" | "gif";
+  kind: "text" | "image" | "gif" | "video";
   channel?: string; // the orbit it was posted in ("main" if missing)
   text?: string;
   src?: string;
@@ -42,6 +45,9 @@ export type Message = {
   translationFailed?: boolean; // the author's chosen translation couldn't be made
   bot?: boolean; // posted through the notification endpoint (a script or assistant), not by a person
   preview?: LinkPreview; // card for the first link in the text, fetched by the server
+  media?: VideoInfo; // a video's size and shape (videos only)
+  localSrc?: string; // our own video, played from this device while it uploads
+  uploading?: number; // our own video's upload progress, 0 to 1
   pending?: boolean; // sent by us, not yet confirmed by the server
   failed?: string; // why the server refused it
 };

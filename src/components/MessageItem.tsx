@@ -9,6 +9,7 @@ import { LinkPreviewCard } from "./LinkPreviewCard";
 import { Blurred } from "./Blurred";
 import { parseFormatting, type FormatNode } from "../../shared/format.js";
 import { CodeBlock } from "./CodeBlock";
+import { VideoPlayer } from "./VideoPlayer";
 
 /**
  * The message text with **bold**, *italic*, clickable web links and ``` code blocks.
@@ -81,7 +82,7 @@ export const MessageItem = memo(function MessageItem({
       className={`msg relative px-3 py-1.5 border-l-[3px] ${selected ? "bg-panel-2" : "hover:bg-panel/70"} ${m.pending ? "opacity-60" : ""}`}
       style={{ borderLeftColor: color }}
       onClick={(e) => {
-        if ((e.target as HTMLElement).closest("a,button,img")) return;
+        if ((e.target as HTMLElement).closest("a,button,img,video")) return;
         if (confirmed) onSelect(selected ? null : m.id);
       }}
       data-seq={m.seq}
@@ -101,7 +102,7 @@ export const MessageItem = memo(function MessageItem({
           {m.kind !== "text" && shownText && <Formatted text={shownText} />}
         </div>
         <span className="flex-none text-[11px] text-dim tabular-nums" title={new Date(m.createdAt).toLocaleString()}>
-          {m.pending ? "sending…" : time(m.createdAt)}
+          {m.pending ? (m.uploading != null ? `uploading ${Math.round(m.uploading * 100)}%` : "sending…") : time(m.createdAt)}
           {m.editedAt && <span title={`Edited ${new Date(m.editedAt).toLocaleString()}`}> · edited</span>}
         </span>
       </div>
@@ -129,6 +130,17 @@ export const MessageItem = memo(function MessageItem({
             className="block max-h-72 max-w-full w-auto object-contain bg-panel border border-line cursor-zoom-in"
             onClick={() => onViewImage(m.src!)}
           />
+        </Blurred>
+      )}
+
+      {m.kind === "video" && (m.localSrc || (m.src && confirmed)) && (
+        <Blurred blur={blurMedia && !m.localSrc} label="video" className="mt-1.5 w-fit max-w-[min(100%,420px)]">
+          <VideoPlayer src={m.localSrc ?? m.src!} local={!!m.localSrc} info={m.media} label={`Video from ${m.name}`} />
+          {m.uploading != null && (
+            <div className="mt-1 h-1 w-full bg-line" role="progressbar" aria-label="Uploading the video" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(m.uploading * 100)}>
+              <div className="h-full bg-primary transition-[width] duration-200" style={{ width: `${Math.round(m.uploading * 100)}%` }} />
+            </div>
+          )}
         </Blurred>
       )}
 

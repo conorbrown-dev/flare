@@ -147,6 +147,7 @@ export function messageNotification(room, message, orbitName = null) {
   let body = text;
   if (message.kind === "image") body = text ? `📷 ${text}` : "📷 sent an image";
   else if (message.kind === "gif") body = "sent a GIF";
+  else if (message.kind === "video") body = text ? `🎬 ${text}` : "🎬 sent a video";
   if (body.length > PUSH_LIMITS.body) body = `${body.slice(0, PUSH_LIMITS.body - 1)}…`;
   // Messages in the main orbit look as they always did; others name their orbit and open it.
   const channel = message.channel && message.channel !== "main" ? message.channel : null;

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { gifUrlFrom, imageFromTransfer, prepareImage } from "../lib/media";
+import { clock, gifUrlFrom, imageFromTransfer, isVideoFile, megabytes, prepareImage, prepareVideo, VIDEO_ACCEPT, type PickedVideo } from "../lib/media";
 import type { Message, Outgoing } from "../lib/types";
 import { EmojiPicker } from "./EmojiPicker";
 import { GifPicker } from "./GifPicker";
@@ -13,6 +13,7 @@ type Props = {
   handle: RefObject<ComposerHandle | null>;
   editing: Message | null;
   onSend: (out: Outgoing) => void;
+  onSendVideo: (video: PickedVideo, text?: string) => void;
   onSaveEdit: (id: string, text: string) => void;
   onCancelEdit: () => void;
   onEditLast: () => void;
@@ -28,9 +29,18 @@ const Icon = ({ d, label }: { d: string; label: string }) => (
   </svg>
 );
 
-export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, onEditLast, onError, languageNote, onOpenLanguage }: Props) {
+export function Composer({ handle, editing, onSend, onSendVideo, onSaveEdit, onCancelEdit, onEditLast, onError, languageNote, onOpenLanguage }: Props) {
   const [text, setText] = useState("");
   const [image, setImage] = useState<string | null>(null);
+  const [video, setVideoState] = useState<PickedVideo | null>(null);
+  const videoRef = useRef<PickedVideo | null>(null);
+  /** Picks (or, with null, drops) the video to send; a dropped one's local link is let go. */
+  const setVideo = (next: PickedVideo | null, keepOld = false) => {
+    if (videoRef.current && videoRef.current !== next && !keepOld) URL.revokeObjectURL(videoRef.current.url);
+    videoRef.current = next;
+    setVideoState(next);
+  };
+  useEffect(() => () => { if (videoRef.current) URL.revokeObjectURL(videoRef.current.url); }, []);
   const [preparing, setPreparing] = useState(false);
   const [picker, setPicker] = useState<"emoji" | "gif" | null>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -83,10 +93,18 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
   async function attach(file: File) {
     setPreparing(true);
     try {
-      setImage(await prepareImage(file));
+      if (isVideoFile(file)) {
+        const picked = await prepareVideo(file);
+        setImage(null);
+        setVideo(picked);
+      } else {
+        const prepared = await prepareImage(file);
+        setVideo(null);
+        setImage(prepared);
+      }
       box.current?.focus();
     } catch (err) {
-      onError((err as Error).message || "Couldn't read that image.");
+      onError((err as Error).message || "Couldn't read that file.");
     } finally {
       setPreparing(false);
     }
@@ -100,6 +118,7 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
       draftBeforeEdit.current = text;
       setText(editing.text ?? "");
       setImage(null);
+      setVideo(null);
       requestAnimationFrame(() => {
         const el = box.current;
         if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
@@ -128,7 +147,10 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
       onCancelEdit(); // leaving edit mode brings back whatever you were typing before
       return;
     }
-    if (image) {
+    if (video) {
+      onSendVideo(video, trimmed || undefined);
+      setVideo(null, true); // the message now plays it from this device while it uploads
+    } else if (image) {
       onSend({ kind: "image", src: image, text: trimmed || undefined });
       setImage(null);
     } else if (trimmed) {
@@ -150,7 +172,7 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
     requestAnimationFrame(() => el?.setSelectionRange(start + emoji.length, start + emoji.length));
   }
 
-  const canSend = !preparing && (!!image || !!text.trim() || (!!editing && editing.kind !== "text"));
+  const canSend = !preparing && (!!image || !!video || !!text.trim() || (!!editing && editing.kind !== "text"));
 
   return (
     <div className="flex-none border-t border-line bg-panel px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
@@ -169,15 +191,21 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
           <button className="chip" onClick={onCancelEdit}>Cancel</button>
         </div>
       )}
-      {(image || preparing) && (
+      {(image || video || preparing) && (
         <div className="flex items-end gap-2 px-1 pb-2">
           {image ? (
             <img src={image} alt="Image to send" className="h-20 max-w-40 object-contain border border-line bg-bg" />
+          ) : video ? (
+            <video src={video.url} muted playsInline preload="metadata" aria-label="Video to send" className="h-20 max-w-40 object-contain border border-line bg-black" />
           ) : (
             <div className="h-20 w-28 grid place-items-center border border-dashed border-line text-dim text-xs">Preparing…</div>
           )}
-          <span className="text-xs text-dim flex-1">Add a caption below, or just send.</span>
+          <span className="text-xs text-dim flex-1">
+            {video && <span className="block text-text/80">Video · {video.duration ? `${clock(video.duration)} · ` : ""}{megabytes(video.file.size)}</span>}
+            Add a caption below, or just send.
+          </span>
           {image && <button className="chip" onClick={() => setImage(null)}>Remove</button>}
+          {video && <button className="chip" onClick={() => setVideo(null)}>Remove</button>}
         </div>
       )}
       {hasSelection && (
@@ -191,8 +219,8 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
       <div className="flex items-end gap-1">
         {!editing && (
           <>
-            <button className="icon-btn !w-10 !h-10 flex-none" onClick={() => fileInput.current?.click()} aria-label="Attach an image" title="Attach an image">
-              <Icon label="Attach an image" d="M21 12.5 12.9 20.6a5.2 5.2 0 0 1-7.4-7.4l8.5-8.5a3.5 3.5 0 0 1 4.9 4.9l-8.5 8.5a1.7 1.7 0 0 1-2.5-2.5l7.8-7.8" />
+            <button className="icon-btn !w-10 !h-10 flex-none" onClick={() => fileInput.current?.click()} aria-label="Attach an image or video" title="Attach an image or video">
+              <Icon label="Attach an image or video" d="M21 12.5 12.9 20.6a5.2 5.2 0 0 1-7.4-7.4l8.5-8.5a3.5 3.5 0 0 1 4.9 4.9l-8.5 8.5a1.7 1.7 0 0 1-2.5-2.5l7.8-7.8" />
             </button>
             <button className="icon-btn !w-10 !h-10 flex-none font-bold text-[12px] tracking-wide" onClick={() => setPicker("gif")} aria-label="Send a GIF" title="Send a GIF">
               <span className="border border-current px-1 leading-4">GIF</span>
@@ -219,9 +247,9 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
             else if (mod && (e.key === "i" || e.key === "I")) { e.preventDefault(); toggleFormat("_"); }
             else if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !touchFirst()) { e.preventDefault(); submit(); }
             else if (e.key === "Escape" && editing) { e.preventDefault(); onCancelEdit(); }
-            else if (e.key === "ArrowUp" && !text && !editing && !image) { e.preventDefault(); onEditLast(); }
+            else if (e.key === "ArrowUp" && !text && !editing && !image && !video) { e.preventDefault(); onEditLast(); }
           }}
-          placeholder={image ? "Add a caption…" : "Message"}
+          placeholder={image || video ? "Add a caption…" : "Message"}
           aria-label={editing ? "Edit message" : "Message"}
           enterKeyHint={touchFirst() ? "enter" : "send"}
           className="input flex-1 min-w-0 !text-base !py-2 resize-none leading-snug"
@@ -241,7 +269,7 @@ export function Composer({ handle, editing, onSend, onSaveEdit, onCancelEdit, on
       <input
         ref={fileInput}
         type="file"
-        accept="image/png,image/jpeg,image/gif,image/webp,image/heic,image/heif"
+        accept={`image/png,image/jpeg,image/gif,image/webp,image/heic,image/heif,${VIDEO_ACCEPT}`}
         hidden
         onChange={(e) => { const f = e.target.files?.[0]; if (f) attach(f); e.target.value = ""; }}
       />
