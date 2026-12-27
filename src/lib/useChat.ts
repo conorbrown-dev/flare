@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { clientId, uid } from "./storage";
+import { clientId, savedName, saveName, uid } from "./storage";
 import type { Me, Member, Message, Orbit, Outgoing, Share, SystemLine } from "./types";
 import { DEFAULT_ICE, type RtcData } from "./screenShare";
 
@@ -20,6 +20,8 @@ export type ChatEvent =
   | { type: "orbit"; kind: "create" | "rename" | "delete"; id: string; name: string; old?: string; by: string; authorId: string; mine: boolean }
   /** This tab now shows another orbit (after switching, or because the one on screen was deleted). */
   | { type: "orbit_view"; channel: string }
+  /** Someone changed their name (`old` equals `name` when nothing changed). */
+  | { type: "renamed"; authorId: string; name: string; old: string; mine: boolean }
   /** Someone picked a new color (their messages and name change with it). */
   | { type: "recolor"; authorId: string; color: number }
   /** The owner signed out every other saved device (this many). */
@@ -54,6 +56,17 @@ function ordered(list: Message[]) {
 
 const MAIN = "main";
 
+/** A message with one person's name changed, on the message itself and on their reactions. */
+function renamedIn(m: Message, authorId: string, name: string): Message {
+  const reacted = m.reactions.some((r) => r.users.some((u) => u.authorId === authorId && u.name !== name));
+  if ((m.authorId !== authorId || m.name === name) && !reacted) return m;
+  return {
+    ...m,
+    name: m.authorId === authorId ? name : m.name,
+    reactions: reacted ? m.reactions.map((r) => ({ ...r, users: r.users.map((u) => (u.authorId === authorId ? { ...u, name } : u)) })) : m.reactions,
+  };
+}
+
 export function useChat({ room, name, password, announce, channel: initialChannel, onEvent }: Options) {
   const [status, setStatus] = useState<ChatStatus>("connecting");
   const [joinError, setJoinError] = useState<{ code: string; message: string } | null>(null);
@@ -83,6 +96,8 @@ export function useChat({ room, name, password, announce, channel: initialChanne
 
   const ws = useRef<WebSocket | null>(null);
   const meRef = useRef<Me | null>(null);
+  // The name to join with. This device's saved name wins, so a name changed in another tab or room is used here too.
+  const nameRef = useRef(name);
   const joined = useRef(false);
   const stopped = useRef(false); // true after a fatal error, room deletion or leaving
   // "X joined" is for pressing the join button, so only the first successful join announces.
@@ -130,7 +145,8 @@ export function useChat({ room, name, password, announce, channel: initialChanne
       joined.current = false;
 
       sock.onopen = () => {
-        sock.send(JSON.stringify({ type: "join", room, name, password, clientId: clientId(), announce: !announced.current, channel: channelRef.current }));
+        nameRef.current = savedName() || nameRef.current;
+        sock.send(JSON.stringify({ type: "join", room, name: nameRef.current, password, clientId: clientId(), announce: !announced.current, channel: channelRef.current }));
         pinger = setInterval(() => sock.readyState === WebSocket.OPEN && sock.send('{"type":"ping"}'), 25_000);
       };
 
@@ -243,6 +259,26 @@ export function useChat({ room, name, password, announce, channel: initialChanne
             }
             setMessages((list) => list.map((m) => (m.authorId === authorId && m.color !== color ? { ...m, color } : m)));
             onEventRef.current({ type: "recolor", authorId, color });
+            break;
+          }
+          case "renamed": { // someone changed their name: their messages, reactions, member row and shares follow
+            const { authorId, name: newName, old } = msg;
+            if (msg.members) setMembers(msg.members);
+            if (msg.shares) setShares(msg.shares);
+            const cur = meRef.current;
+            const mine = !!cur && cur.authorId === authorId;
+            if (mine && cur) {
+              meRef.current = { ...cur, name: newName };
+              setMe(meRef.current);
+              nameRef.current = newName;
+              saveName(newName); // other rooms on this device use it from now on
+              for (const [id, m] of outbox.current) outbox.current.set(id, { ...m, name: newName });
+            }
+            if (old !== newName) {
+              setMessages((list) => list.map((m) => renamedIn(m, authorId, newName)));
+              if (old) addSystem(`${old} is now ${newName}`);
+            }
+            onEventRef.current({ type: "renamed", authorId, name: newName, old: old ?? newName, mine });
             break;
           }
           case "left":
@@ -439,6 +475,7 @@ export function useChat({ room, name, password, announce, channel: initialChanne
     deleteRoom: () => raw({ type: "delete_room" }) || offline(),
     setBackground: (src: string | null) => raw({ type: "set_background", src }) || offline(),
     setColor: (color: number) => raw({ type: "set_color", color }) || offline(),
+    setName: (newName: string) => raw({ type: "set_name", name: newName }) || offline(),
     createAgentToken: () => raw({ type: "create_agent_token" }) || offline(),
     revokeAgentToken: () => raw({ type: "revoke_agent_token" }) || offline(),
     forgetNewAgentToken: () => setNewAgentToken(null),

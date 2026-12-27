@@ -57,6 +57,13 @@ function cleanChannelName(raw) {
   return name;
 }
 
+/** A person's name: spaces squeezed, no control characters, 1-24 characters. */
+export function cleanUserName(raw) {
+  const name = String(raw ?? "").replace(/\s+/g, " ").replace(/\p{Cc}/gu, "").trim();
+  if (!name || name.length > LIMITS.userName) throw new ChatError("invalid", `Pick a name of 1-${LIMITS.userName} characters.`);
+  return name;
+}
+
 export function normalizeRoomName(raw) {
   const name = String(raw ?? "").trim().toLowerCase();
   return LIMITS.roomName.test(name) ? name : null;
@@ -274,8 +281,7 @@ export class RoomStore {
   join(conn, { room: rawRoom, name: rawName, password, clientId, channel: rawChannel }, { unlocked = false } = {}) {
     const roomName = normalizeRoomName(rawRoom);
     if (!roomName) throw new ChatError("invalid", "Room names use letters, numbers, - and _ (max 40).");
-    const name = String(rawName ?? "").trim().replace(/\s+/g, " ");
-    if (!name || name.length > LIMITS.userName) throw new ChatError("invalid", `Pick a name of 1-${LIMITS.userName} characters.`);
+    const name = cleanUserName(rawName);
     if (typeof clientId !== "string" || clientId.length < 16 || clientId.length > 100) throw new ChatError("invalid", "Missing client id.");
     if (password != null && (typeof password !== "string" || password.length > LIMITS.password)) throw new ChatError("invalid", "Password is too long.");
 
@@ -300,6 +306,10 @@ export class RoomStore {
       }
     }
 
+    // Changed your name since you were last here (in another room, or on the join form)?
+    // Your earlier messages here take the new one, so you show up under one name.
+    const renamedFrom = created ? null : this.renameAuthor(room, authorId, name);
+
     const wasConnected = room.isConnected(authorId);
     const [color, newColor] = room.pickColor(authorId);
     if (newColor) this.db?.saveColors(room);
@@ -308,7 +318,61 @@ export class RoomStore {
     const member = { authorId, name, color, channel: wanted && room.channels.has(wanted) ? wanted : DEFAULT_CHANNEL };
     room.connections.set(conn, member);
     room.lastActivity = Date.now();
-    return { room, member, created, firstConnection: !wasConnected };
+    return { room, member, created, firstConnection: !wasConnected, renamedFrom };
+  }
+
+  /**
+   * Gives everything of this person's in the room their new name: their open tabs,
+   * their screen shares, their earlier messages and their reactions. Ownership,
+   * colors and sign-ins follow the person's id, not their name, so they stay as they are.
+   * Returns the name they had before (null if nothing had another name).
+   */
+  renameAuthor(room, authorId, name) {
+    let old = null;
+    const reacted = [];
+    let renamedMessages = false;
+    for (const msg of room.messages) {
+      if (msg.authorId === authorId && msg.name !== name) {
+        old = msg.name;
+        msg.name = name;
+        renamedMessages = true;
+      }
+      let changed = false;
+      for (const users of msg.reactions.values()) {
+        if (users.has(authorId) && users.get(authorId) !== name) { users.set(authorId, name); changed = true; }
+      }
+      if (changed) reacted.push(msg);
+    }
+    for (const m of room.connections.values()) {
+      if (m.authorId === authorId && m.name !== name) { old = m.name; m.name = name; }
+    }
+    for (const s of room.shares.values()) if (s.authorId === authorId) s.name = name;
+    if (renamedMessages || reacted.length) this.db?.renameAuthor(room, authorId, name, reacted);
+    return old;
+  }
+
+  /**
+   * Someone changes their name while in the room. Nobody else here right now can
+   * have it, and neither can anyone whose messages are still in the room's history
+   * (so nobody can take over another person's name on older messages). A change of
+   * capitals only ("bob" to "Bob") is fine. Returns { name, old }, or null if unchanged.
+   */
+  setName(room, member, { name: rawName }) {
+    const name = cleanUserName(rawName);
+    if (name === member.name) return null;
+    const lower = name.toLowerCase();
+    for (const m of room.connections.values()) {
+      if (m.authorId !== member.authorId && m.name.toLowerCase() === lower) throw new ChatError("name_taken", `Someone here is already called ${m.name}.`);
+    }
+    for (const msg of room.messages) {
+      if (msg.authorId !== member.authorId && msg.name.toLowerCase() === lower) {
+        throw new ChatError("name_taken", `${msg.name} already has messages in #${room.name}. Pick another name.`);
+      }
+    }
+    const old = member.name;
+    room.lastActivity = Date.now();
+    this.renameAuthor(room, member.authorId, name);
+    return { name, old };
   }
 
   /** Returns the member if this was their last open connection (they really left). */

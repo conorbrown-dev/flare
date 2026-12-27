@@ -152,6 +152,7 @@ export class Db {
       deletePushSub: q("DELETE FROM push_subs WHERE room = ? AND endpoint = ?"),
       savePreview: q("UPDATE messages SET preview = ? WHERE id = ?"),
       recolorMessages: q("UPDATE messages SET color = ? WHERE room = ? AND author_id = ?"),
+      renameMessages: q("UPDATE messages SET name = ? WHERE room = ? AND author_id = ?"),
       getSession: q("SELECT * FROM room_sessions WHERE room = ? AND device = ?"),
       saveSession: q(`INSERT INTO room_sessions (room, device, pw_version, author_id, created_at, last_used) VALUES (?, ?, ?, ?, ?, ?)
                       ON CONFLICT (room, device) DO UPDATE SET pw_version = excluded.pw_version, author_id = excluded.author_id, last_used = excluded.last_used`),
@@ -229,6 +230,18 @@ export class Db {
   /** Someone changed their color: their earlier messages in the room change with it. */
   recolorMessages(room, authorId, color) {
     this.q.recolorMessages.run(color, room.name, authorId);
+  }
+
+  /**
+   * Someone changed their name: their earlier messages in the room show the new one,
+   * and so do their reactions (`reacted`: the messages whose reactions changed).
+   */
+  renameAuthor(room, authorId, name, reacted = []) {
+    this.transaction(() => {
+      this.q.renameMessages.run(name, room.name, authorId);
+      for (const m of reacted) this.q.updateMessage.run(m.text ?? null, m.editedAt ?? null, reactionsToJson(m.reactions), JSON.stringify(m.translations ?? {}), m.id);
+      this.q.touchRoom.run(room.lastActivity, room.seq, room.name);
+    });
   }
 
   saveBackground(room) {

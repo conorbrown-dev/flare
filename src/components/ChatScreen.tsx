@@ -67,6 +67,7 @@ function preview(m: Pick<Message, "kind" | "text">) {
 
 const MAIN = "main";
 const ORBIT_NAME_MAX = 32;
+const USER_NAME_MAX = 24;
 const orbitPath = (room: string, id: string) => (id === MAIN ? `/${room}` : `/${room}/${id}`);
 
 export function ChatScreen({ room, orbit, name, password, announce, onJoinError, onDeleted, onBackground }: Props) {
@@ -74,7 +75,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   const [unread, setUnread] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Message | null>(null);
-  const [sheet, setSheet] = useState<null | "rooms" | "members" | "menu" | "color" | "theme" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
+  const [sheet, setSheet] = useState<null | "rooms" | "members" | "menu" | "name" | "color" | "theme" | "delete-room" | "sign-out-devices" | "background" | "language" | "agent-token" | "new-orbit" | "orbits" | { reactTo: string } | { confirmDelete: Message } | { image: string } | { renameOrbit: Orbit } | { deleteOrbit: Orbit }>(null);
   // This room's theme color on this device (null = Flare orange). Separate from the name color above.
   const [themeColor, setThemeColor] = useState<string | null>(() => normalizeHex(savedTheme(room)));
   const pickTheme = (hex: string | null) => {
@@ -89,6 +90,8 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
     return () => window.removeEventListener("storage", sync);
   }, [room]);
   const [orbitDraft, setOrbitDraft] = useState("");
+  const [nameDraft, setNameDraft] = useState("");
+  const [renaming, setRenaming] = useState(false); // waiting for the server to take a new name
   // Orbits: what this tab shows and the room's list, kept in refs for the event handler below.
   const orbitsRef = useRef<Orbit[]>([]);
   const channelRef = useRef(orbit || MAIN);
@@ -169,6 +172,12 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
     } else if (e.type === "leave") {
       toast(`${e.member.name} left the room`);
       notify(`#${room}`, `${e.member.name} left the room`, `room-${room}-presence`);
+    } else if (e.type === "renamed") {
+      if (e.mine) {
+        setRenaming(false);
+        setSheet((s) => (s === "name" ? null : s));
+        if (e.old !== e.name) toast(`You're now ${e.name}.`);
+      }
     } else if (e.type === "recolor") {
       if (e.authorId === myIdRef.current) toast(`Your color is now ${colorName(e.color).toLowerCase()}.`);
     } else if (e.type === "devices_signed_out") {
@@ -176,6 +185,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
     } else if (e.type === "background") {
       toast(e.background ? `${e.by} changed the room background` : `${e.by} switched the room back to the space background`);
     } else if (e.type === "error") {
+      if (e.request === "set_name") setRenaming(false);
       if (e.request === "translate" && e.id) setChosen((c) => { const { [e.id!]: _, ...rest } = c; return rest; });
       toast(e.message, "error");
     } else if (e.type === "push_test_result") {
@@ -197,6 +207,13 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   viewRef.current = chat.viewOrbit;
   const current = chat.orbits.find((o) => o.id === chat.channel);
   const currentName = current?.name ?? (chat.channel === MAIN ? MAIN : chat.channel);
+  const openNameSheet = () => { setNameDraft(chat.me?.name ?? name); setRenaming(false); setSheet("name"); };
+  const submitName = () => {
+    const next = nameDraft.trim().replace(/\s+/g, " ");
+    if (!next || renaming) return;
+    if (next === chat.me?.name) return setSheet(null);
+    if (chat.setName(next)) setRenaming(true);
+  };
   const canManage = (o: Orbit) => !!chat.me && (chat.me.isOwner || (o.id !== MAIN && o.createdBy === chat.me.authorId));
 
   // The address follows the orbit on screen, so links and reloads open it.
@@ -561,7 +578,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
           <p className="text-[12px] text-dim truncate">
             {status === "open" ? `${members.length} here${chat.me ? ` · you're ` : ""}` : status === "reconnecting" ? "Reconnecting…" : "Connecting…"}
             {status === "open" && me && (
-              <button className="bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2" style={{ color: colorFor(me.color) }} onClick={() => setSheet("color")} aria-label={`${me.name}, change your name color`} title="Change your name color">{me.name}</button>
+              <button className="bg-transparent border-0 p-0 cursor-pointer underline decoration-dotted underline-offset-2" style={{ color: colorFor(me.color) }} onClick={() => openNameSheet()} aria-label={`${me.name}, change your name or its color`} title="Change your name or its color">{me.name}</button>
             )}
           </p>
         </div>
@@ -731,7 +748,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
                   <span className="font-semibold truncate" style={{ color: colorFor(m.color) }}>{m.name}</span>
                   {chat.orbits.length > 1 && m.channel && <span className="text-[12px] text-dim truncate">in {orbitLabel(m.channel)}</span>}
                 </span>
-                {m.authorId === me?.authorId && <button className="chip flex-none" onClick={() => setSheet("color")}>Name color</button>}
+                {m.authorId === me?.authorId && <button className="chip flex-none" onClick={() => openNameSheet()}>Change name</button>}
                 {m.authorId === me?.authorId && <span className="tag">you</span>}
               </li>
             ))}
@@ -762,6 +779,10 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
               )}
             </MenuGroup>
             <MenuGroup label="Look and language">
+              <button className={`${MENU_BTN} !flex items-center gap-1.5`} onClick={() => openNameSheet()}>
+                <span className="truncate">Your name…</span>
+                <span className="text-[12px] truncate" style={{ color: colorFor(me?.color ?? 0) }}>{me?.name}</span>
+              </button>
               <button className={`${MENU_BTN} !flex items-center gap-1.5`} onClick={() => setSheet("color")}>
                 <span className="w-3 h-3 flex-none" style={{ background: colorFor(me?.color ?? 0) }} aria-hidden="true" />
                 <span className="truncate">Name color…</span>
@@ -819,6 +840,42 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
               {me?.isOwner && <>You started this room, so you can change its background, give AI agents a token, or delete it.</>}
             </p>
           )}
+        </Sheet>
+      )}
+
+      {sheet === "name" && (
+        <Sheet
+          title="Your name"
+          onClose={() => setSheet(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setSheet(null)}>Cancel</button>
+              <button className="btn primary" form="rename-me" disabled={!nameDraft.trim() || renaming}>{renaming ? "Saving…" : "Save"}</button>
+            </>
+          }
+        >
+          <form id="rename-me" className="form !overflow-visible" onSubmit={(e) => { e.preventDefault(); submitName(); }}>
+            <label className="field">
+              <span className="field-label">Name</span>
+              <input
+                className="input !text-base"
+                autoFocus
+                maxLength={USER_NAME_MAX}
+                value={nameDraft}
+                onChange={(e) => setNameDraft(e.target.value)}
+                autoComplete="nickname"
+                enterKeyHint="done"
+              />
+              <span className="field-msg">
+                Everyone in #{room} sees the change, and your earlier messages here show your new name. Other rooms you open on this device switch to it too.
+              </span>
+            </label>
+          </form>
+          <button className={`${MENU_BTN} !flex items-center gap-1.5 mt-3 w-full`} onClick={() => setSheet("color")}>
+            <span className="w-3 h-3 flex-none" style={{ background: colorFor(me?.color ?? 0) }} aria-hidden="true" />
+            <span className="truncate">Name color…</span>
+            <span className="text-[12px] truncate" style={{ color: colorFor(me?.color ?? 0) }}>{colorName(me?.color ?? 0)}</span>
+          </button>
         </Sheet>
       )}
 

@@ -409,6 +409,11 @@ function broadcastOrbit(room, channel, msg, authorId = null) {
   }
 }
 
+/** Someone's name changed: their messages, reactions, member row and screen shares show the new one. */
+function broadcastRename(room, authorId, name, old) {
+  broadcast(room, { type: "renamed", authorId, name, old, members: room.members(), shares: [...room.shares.values()].map(publicShare) });
+}
+
 const ACTIVITY_TEXT = 200;
 
 /**
@@ -576,6 +581,8 @@ wss.on("connection", (ws, req) => {
           channels: room.publicChannels(),
           messages: room.channelMessages(member.channel).map(publicMessage),
         });
+        // They changed their name since they were last here: everyone sees the old one become the new one.
+        if (joined.renamedFrom) broadcastRename(room, member.authorId, member.name, joined.renamedFrom);
         if (joined.firstConnection) {
           // "X joined" only when they pressed the join button (announce). A reconnect,
           // a reload or opening the room link with a saved name just updates the member list.
@@ -741,6 +748,13 @@ wss.on("connection", (ws, req) => {
       if (msg.type === "set_background") {
         const background = store.setBackground(room, member, msg);
         return broadcast(room, { type: "room_updated", background, by: member.name });
+      }
+      if (msg.type === "set_name") {
+        if (tokens <= 0) throw new ChatError("rate_limited", "Slow down a little.");
+        tokens -= 1;
+        const renamed = store.setName(room, member, msg);
+        if (!renamed) return send(ws, { type: "renamed", authorId: member.authorId, name: member.name, old: member.name, members: room.members() });
+        return broadcastRename(room, member.authorId, renamed.name, renamed.old);
       }
       if (msg.type === "set_color") {
         const color = store.setColor(room, member, msg);
