@@ -1,7 +1,7 @@
 // The opening screen's list of recent rooms (src/lib/recentRooms.ts, loaded with Node's type stripping).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addRecentRoom, lastVisited, MAX_RECENT_ROOMS, parseRecentRooms, removeRecentRooms, ROOM_RE, roomSlug, switcherRooms } from "../src/lib/recentRooms.ts";
+import { addRecentRoom, lastVisited, launchRoom, MAX_RECENT_ROOMS, parseRecentRooms, removeRecentRooms, ROOM_RE, roomSlug, switcherRooms } from "../src/lib/recentRooms.ts";
 
 test("joining a room puts it at the top, once", () => {
   let list = [];
@@ -84,4 +84,16 @@ test("typed room names become addresses", () => {
   assert.equal(roomSlug("  Friday Game Night "), "friday-game-night");
   assert.equal(roomSlug("--Hi!"), "hi");
   assert.ok(ROOM_RE.test(roomSlug("Work Notifications")));
+});
+
+test("opening the app goes back to the room that was open last", () => {
+  assert.equal(launchRoom("/", "", "games"), "games");
+  assert.equal(launchRoom("/", "?source=pwa", "games"), "games");
+});
+
+test("the room list still shows after Leave room, with ?home, or inside a room", () => {
+  assert.equal(launchRoom("/", "", null), null); // Leave room clears the last room
+  assert.equal(launchRoom("/", "?home", "games"), null);
+  assert.equal(launchRoom("/games", "", "work"), null);
+  assert.equal(launchRoom("/", "", "Not a room!"), null);
 });

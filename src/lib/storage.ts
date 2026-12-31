@@ -61,8 +61,15 @@ export const saveTranslateTo = (code: string | null) => set(local, "chat.transla
 export const recentRooms = (): RecentRoom[] => parseRecentRooms(get(local, "chat.recentRooms"));
 export const rememberRoom = (room: string) =>
   set(local, "chat.recentRooms", JSON.stringify(addRecentRoom(recentRooms(), room, Date.now())));
-export const forgetRooms = (rooms: string[]) =>
+export const forgetRooms = (rooms: string[]) => {
   set(local, "chat.recentRooms", JSON.stringify(removeRecentRooms(recentRooms(), rooms)));
+  if (rooms.includes(lastRoom() ?? "")) saveLastRoom(null);
+};
+
+// The room this device had open last. Opening the app ("/") goes straight back to it;
+// Leave room clears it, so the opening screen shows instead.
+export const lastRoom = () => get(local, "chat.lastRoom");
+export const saveLastRoom = (room: string | null) => set(local, "chat.lastRoom", room);
 
 // A recent room's Join button counts as pressing "Join room": the room shows "X joined".
 // The press is noted for the page load that opens the room, then used up.

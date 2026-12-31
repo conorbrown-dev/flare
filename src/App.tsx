@@ -184,7 +184,7 @@ function JoinForm({ info, error, onJoin }: { info: RoomInfo; error?: string; onJ
           </button>
         )}
       </form>
-      <a href="/" className="text-[12px] text-dim self-center hover:text-primary">Choose a different room</a>
+      <a href="/?home" className="text-[12px] text-dim self-center hover:text-primary">Choose a different room</a>
     </Frame>
   );
 }
@@ -284,7 +284,7 @@ function Screens({ onBackground }: { onBackground: (image: string | null) => voi
             {phase.byMe ? `You deleted #${room}.` : `${phase.by || "The room's creator"} deleted #${room}.`} All of its messages are gone.
           </p>
           <div className="flex gap-2">
-            <a className="btn no-underline" href="/">Home</a>
+            <a className="btn no-underline" href="/?home">Home</a>
             <a className="btn primary no-underline" href={`/${room}`}>Start #{room} again</a>
           </div>
         </Frame>

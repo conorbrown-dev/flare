@@ -56,6 +56,17 @@ export function removeRecentRooms(list: RecentRoom[], rooms: string[]): RecentRo
   return list.filter((r) => !gone.has(r.room));
 }
 
+/**
+ * Where opening Flare's front page should go. Opening the app (the home-screen icon opens "/")
+ * goes back to the room this device had open last, so it doesn't look like a sign-out.
+ * "/?home" always shows the opening screen, and so does "/" after Leave room (no last room).
+ */
+export function launchRoom(pathname: string, search: string, lastRoom: string | null): string | null {
+  if (pathname !== "/" && pathname !== "") return null;
+  if (new URLSearchParams(search).has("home")) return null;
+  return lastRoom && ROOM_RE.test(lastRoom) ? lastRoom : null;
+}
+
 function sortRecent(list: RecentRoom[]) {
   return [...list].sort((a, b) => b.at - a.at);
 }

@@ -5,7 +5,7 @@ import { existingPushSubscription, notificationPermission, notify, notifyNow, pu
 import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "../lib/languages";
 import { isVideoFile, prepareImage } from "../lib/media";
 import {
-  notificationsWanted, pushWanted, rememberRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
+  notificationsWanted, pushWanted, rememberRoom, saveLastRoom, savedPrimaryLanguage, setPushWanted, savedTranslateTo, savePrimaryLanguage, saveTranslateTo, setNotificationsWanted,
   setSoundWanted, soundWanted, uid, blurMediaWanted, setBlurMediaWanted, seenOrbits, saveSeenOrbits, savePassword, clientId,
   savedTheme, saveTheme, themeKey,
 } from "../lib/storage";
@@ -249,15 +249,19 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   }
 
   // Lock-screen notifications were on: hand this device's subscription to the chat,
-  // which sends it on every join. If the browser dropped it, offer to turn it on again.
+  // which sends it on every join. If the browser dropped it (Android renews them now and
+  // then), get a new one quietly while notification permission is still granted; only if
+  // that fails, offer to turn it on again.
   useEffect(() => {
     if (!pushKey || !pushOn) return;
     let cancelled = false;
-    existingPushSubscription(pushKey).then((sub) => {
-      if (cancelled) return;
-      if (sub) chat.setPush(sub);
-      else { setPushOn(false); setPushWanted(room, false); }
-    });
+    existingPushSubscription(pushKey)
+      .then((sub) => sub ?? (notificationPermission() === "granted" ? subscribePush(pushKey).catch(() => null) : null))
+      .then((sub) => {
+        if (cancelled) return;
+        if (sub) chat.setPush(sub);
+        else { setPushOn(false); setPushWanted(room, false); }
+      });
     return () => { cancelled = true; };
   }, [pushKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -300,7 +304,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   }
 
   // Joined: put the room at the top of this device's recent rooms on the opening screen.
-  useEffect(() => { if (status === "open") rememberRoom(room); }, [status, room]);
+  useEffect(() => { if (status === "open") { rememberRoom(room); saveLastRoom(room); } }, [status, room]);
 
   useEffect(() => {
     if (status === "join_error" && chat.joinError) onJoinError(chat.joinError.code, chat.joinError.message);
@@ -829,7 +833,7 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
               <a
                 className={`${MENU_BTN} no-underline`}
                 href="/"
-                onClick={(e) => { e.preventDefault(); setSheet(null); savePassword(room, null); chat.leave().then(() => location.assign("/")); }}
+                onClick={(e) => { e.preventDefault(); setSheet(null); savePassword(room, null); saveLastRoom(null); chat.leave().then(() => location.assign("/")); }}
               >Leave room</a>
               {me?.isOwner && (
                 <button className={`${MENU_BTN} !text-primary !border-primary-dim`} onClick={() => setSheet("delete-room")}>Delete room…</button>
