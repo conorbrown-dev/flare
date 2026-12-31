@@ -15,8 +15,10 @@ self.addEventListener("push", (event) => {
     body: data.body || "New message",
     tag: data.tag,
     renotify: !!data.tag,
-    icon: "/icon.svg",
-    badge: "/icon.svg",
+    // PNG, not SVG: Android can't draw SVG notification icons. The badge is the small
+    // status-bar icon, so it's white on transparent (Android keeps only its shape).
+    icon: "/icon-192.png",
+    badge: "/badge-96.png",
     data: { url },
   }));
 });

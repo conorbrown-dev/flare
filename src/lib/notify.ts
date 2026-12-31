@@ -61,6 +61,15 @@ export async function subscribePush(key: string): Promise<PushSubscriptionJSON> 
   return sub.toJSON();
 }
 
+/** Drops this browser's push subscription (every room's lock-screen notifications on this device). */
+export async function unsubscribePush(): Promise<void> {
+  if (!pushSupported()) return;
+  try {
+    const reg = swReg ?? (await navigator.serviceWorker.getRegistration());
+    await (await reg?.pushManager.getSubscription())?.unsubscribe();
+  } catch { /* nothing to drop */ }
+}
+
 export async function requestNotifications(): Promise<boolean> {
   if (!notificationsSupported()) return false;
   if (Notification.permission === "granted") return true;
@@ -89,7 +98,7 @@ async function show(title: string, body: string, tag?: string, silent = false, u
   // One notification per room (the tag) that updates in place, but re-alerts for each
   // new message. Without renotify, Chrome silently swaps the text and nobody notices.
   const options: NotificationOptions & { renotify?: boolean } = {
-    body, tag, renotify: !!tag, icon: "/icon.svg", badge: "/icon.svg", data: { url: url ? new URL(url, location.origin).href : location.href },
+    body, tag, renotify: !!tag, icon: "/icon-192.png", badge: "/badge-96.png", data: { url: url ? new URL(url, location.origin).href : location.href },
   };
   if (silent) options.silent = true;
   try {

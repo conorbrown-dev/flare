@@ -454,14 +454,22 @@ function attachPreview(room, message) {
 // whether the chat is on screen right now. A device looking at the room gets no push.
 const connPush = new WeakMap(); // ws -> { endpoint, looking }
 
+// An open page says something at least every 25 seconds (its ping). A phone that locked
+// or froze the page before it could say "not looking" goes quiet, so its last word only
+// counts for this long; after that it gets pushes even though its socket hasn't closed yet.
+const LOOKING_FRESH_MS = Math.max(1000, Number(process.env.PUSH_LOOKING_FRESH_MS) || 40_000); // tests shorten it
+
 /** True if the device has this orbit of the room on screen (looking at another orbit still gets a push). */
-function deviceIsLooking(room, endpoint, channel) {
+function deviceIsLooking(room, endpoint, channel, now = Date.now()) {
   for (const [ws, member] of room.connections) {
     const p = connPush.get(ws);
-    if (p?.endpoint === endpoint && p.looking && member.channel === channel && ws.readyState === ws.OPEN) return true;
+    if (p?.endpoint === endpoint && p.looking && member.channel === channel && ws.readyState === ws.OPEN
+      && now - (ws.lastHeard ?? 0) < LOOKING_FRESH_MS) return true;
   }
   return false;
 }
+
+const pushHost = (endpoint) => { try { return new URL(endpoint).hostname; } catch { return "?"; } };
 
 async function pushTo(roomName, sub, payload) {
   const result = await sendPush(vapid, sub, payload);
@@ -474,13 +482,21 @@ async function pushTo(roomName, sub, payload) {
 
 /** Pushes a new message to every subscribed device in the room, except the sender's and any on screen. */
 function pushToRoom(room, message) {
-  if (!vapid || room.pushSubs.size === 0) return;
+  if (!vapid) return;
   const payload = messageNotification(room.name, message, room.channels.get(message.channel)?.name);
+  const counts = { sent: 0, gone: 0, failed: 0 };
+  let onScreen = 0;
+  const sends = [];
   for (const sub of room.pushSubs.values()) {
     if (sub.authorId === message.authorId) continue;
-    if (deviceIsLooking(room, sub.endpoint, message.channel)) continue;
-    pushTo(room.name, sub, payload).catch((err) => console.error("push:", err));
+    if (deviceIsLooking(room, sub.endpoint, message.channel)) { onScreen += 1; continue; }
+    sends.push(pushTo(room.name, sub, payload).then((r) => { counts[r] = (counts[r] ?? 0) + 1; }, (err) => { counts.failed += 1; console.error("push:", err); }));
   }
+  // One line per message, so the logs show whether a push went out (no names or text).
+  Promise.all(sends).then(() => {
+    if (sends.length === 0 && onScreen === 0) return console.log(`push #${room.name}: no other devices have lock-screen notifications on`);
+    console.log(`push #${room.name}: ${counts.sent} sent, ${counts.gone} expired, ${counts.failed} failed, ${onScreen} skipped (on screen)`);
+  });
 }
 
 // ---------- WebSocket: the chat itself ----------
@@ -629,7 +645,9 @@ wss.on("connection", (ws, req) => {
   ws.isAlive = true;
   ws.on("pong", () => { ws.isAlive = true; });
 
+  ws.lastHeard = Date.now();
   ws.on("message", (raw) => {
+    ws.lastHeard = Date.now(); // anything from the page, its 25-second ping included
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
     if (!msg || typeof msg !== "object") return;
@@ -758,8 +776,10 @@ wss.on("connection", (ws, req) => {
         if (!vapid) throw new ChatError("invalid", "Lock-screen notifications aren't set up on this server.");
         const sub = cleanSubscription(msg.subscription, PUSH_TEST_HOSTS);
         if (!sub) throw new ChatError("invalid", "This browser's push subscription wasn't usable.");
+        const known = room.pushSubs.has(sub.endpoint);
         store.addPushSub(room, member, sub);
         connPush.set(ws, { endpoint: sub.endpoint, looking: !!msg.looking });
+        if (!known) console.log(`push #${room.name}: device added (${pushHost(sub.endpoint)}), ${room.pushSubs.size} in room`);
         return send(ws, { type: "push_subscribed", endpoint: sub.endpoint });
       }
       if (msg.type === "push_unsubscribe") {
@@ -786,7 +806,7 @@ wss.on("connection", (ws, req) => {
         const roomName = room.name;
         setTimeout(() => {
           pushTo(roomName, sub, { title: "Flare test", body: `Lock-screen notifications from #${roomName} are working.`, tag: `test-${roomName}`, url: `/${roomName}` })
-            .then((result) => send(ws, { type: "push_test_result", result }))
+            .then((result) => { console.log(`push #${roomName}: test ${result} (${pushHost(sub.endpoint)})`); send(ws, { type: "push_test_result", result }); })
             .catch((err) => console.error("push test:", err));
         }, delayMs).unref();
         return;

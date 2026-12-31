@@ -146,7 +146,7 @@ before(async () => {
       ...process.env, PORT: String(PORT), GIPHY_API_KEY: "", TRANSLATOR: "mock",
       DATABASE_FILE: path.join(os.tmpdir(), `flare-push-${randomUUID()}.db`),
       VAPID_PUBLIC_KEY: VAPID.publicKey, VAPID_PRIVATE_KEY: VAPID.privateKey, VAPID_SUBJECT: "https://flare.example",
-      PUSH_TEST_HOSTS: "127.0.0.1", NOTIFY_TOKENS: `${AGENT_ROOM}=${AGENT_TOKEN}`,
+      PUSH_TEST_HOSTS: "127.0.0.1", NOTIFY_TOKENS: `${AGENT_ROOM}=${AGENT_TOKEN}`, PUSH_LOOKING_FRESH_MS: "1500",
     },
     stdio: "pipe",
   });
@@ -244,6 +244,35 @@ test("a new message is pushed to other people's devices, encrypted and signed", 
   ana.send({ type: "send", tempId: "t4", kind: "text", text: "phone locked?" });
   assert.equal(benPhone.decrypt((await nextPush(`/ben-${room}`)).body).body, "phone locked?");
   await ana.close();
+});
+
+test("a phone that froze while looking (no word since) gets pushes again before its socket closes", async () => {
+  const room = `push-${randomUUID().slice(0, 8)}`;
+  const ana = await client(), ben = await client();
+  await ana.join(room, "Ana");
+  await ben.join(room, "Ben");
+  const benPhone = fakeDevice(`${pushBase}/ben-${room}`);
+  ben.send({ type: "push_subscribe", subscription: benPhone.subscription, looking: true });
+  await ben.next("push_subscribed");
+
+  // Ben's page just spoke and is on screen: no push.
+  ana.send({ type: "send", tempId: "f1", kind: "text", text: "still there?" });
+  await ben.next("message");
+  await noPush(`/ben-${room}`);
+
+  // Ben's phone locks before the page can say "not looking": the socket stays open but
+  // the page goes silent (no pings). Once its last word is too old, pushes resume.
+  await new Promise((r) => setTimeout(r, 1700));
+  ana.send({ type: "send", tempId: "f2", kind: "text", text: "phone locked?" });
+  assert.equal(benPhone.decrypt((await nextPush(`/ben-${room}`)).body).body, "phone locked?");
+
+  // A ping from the page counts as being heard from again.
+  ben.send({ type: "ping" });
+  await ben.next("pong");
+  ana.send({ type: "send", tempId: "f3", kind: "text", text: "back?" });
+  await ben.next("message");
+  await noPush(`/ben-${room}`);
+  await ana.close(); await ben.close();
 });
 
 test("people joining and leaving never push, by button or by dropped connection", async () => {

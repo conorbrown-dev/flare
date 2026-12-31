@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { colorFor, colorName, PALETTE } from "../lib/colors";
 import { applyTheme, DEFAULT_THEME, normalizeHex, THEME_PRESETS, themeFor, themeName } from "../lib/theme";
-import { existingPushSubscription, notificationPermission, notify, notifyNow, pushSupported, requestNotifications, subscribePush } from "../lib/notify";
+import { existingPushSubscription, notificationPermission, notify, notifyNow, pushSupported, requestNotifications, subscribePush, unsubscribePush } from "../lib/notify";
 import { browserLanguage, fullName, isLanguage, LANGUAGES, nativeName } from "../lib/languages";
 import { isVideoFile, prepareImage } from "../lib/media";
 import {
@@ -248,19 +248,22 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
     else void screen.startSharing();
   }
 
-  // Lock-screen notifications were on: hand this device's subscription to the chat,
-  // which sends it on every join. If the browser dropped it (Android renews them now and
-  // then), get a new one quietly while notification permission is still granted; only if
-  // that fails, offer to turn it on again.
+  // Notifications are on (and lock-screen ones weren't switched off for this room): hand
+  // this device's subscription to the chat, which sends it on every join, so every room
+  // reaches the lock screen without its own switch. If the browser has no subscription yet
+  // or dropped it (Android renews them now and then), get one quietly while notification
+  // permission is granted. If that fails, offer the Turn on banner for this visit; the
+  // room's setting stays as it was, so the next visit tries again.
   useEffect(() => {
     if (!pushKey || !pushOn) return;
+    if (!pushSupported()) { setPushOn(false); return; }
     let cancelled = false;
     existingPushSubscription(pushKey)
       .then((sub) => sub ?? (notificationPermission() === "granted" ? subscribePush(pushKey).catch(() => null) : null))
       .then((sub) => {
         if (cancelled) return;
         if (sub) chat.setPush(sub);
-        else { setPushOn(false); setPushWanted(room, false); }
+        else { setPushOn(false); setPushOfferDismissed(false); }
       });
     return () => { cancelled = true; };
   }, [pushKey]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -458,7 +461,11 @@ export function ChatScreen({ room, orbit, name, password, announce, onJoinError,
   async function toggleNotifications() {
     const permission = notificationPermission();
     if (notifyOn) {
-      if (pushOn) disablePush();
+      // Off everywhere: drop this room's subscription and the browser's own, so no room
+      // reaches the lock screen any more (the push service tells the server it's gone).
+      // Each room's own setting stays, so turning notifications on again brings them back.
+      if (pushOn) { chat.stopPush(); setPushOn(false); }
+      unsubscribePush();
       setNotificationsWanted(false); setNotifyOn(false);
       return toast("Notifications off");
     }
